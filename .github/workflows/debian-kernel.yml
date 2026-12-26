@@ -78,8 +78,29 @@ jobs:
       - name: Configure kernel
         run: |
           cd kernel
-          make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- i9082_debian_defconfig
-          make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- olddefconfig
+          {
+            make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- i9082_debian_defconfig
+            make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- olddefconfig
+          } > /tmp/kernel-configure.log 2>&1
+          tail -50 /tmp/kernel-configure.log
+
+      - name: Report configure result (push log via API on failure)
+        if: always()
+        run: |
+          if [ -f kernel/.config ] && grep -q "^CONFIG_ARM=" kernel/.config; then
+            echo "CONFIGURE_OK"
+            exit 0
+          fi
+          echo "CONFIGURE_FAILED"
+          B64=$(base64 -w0 /tmp/kernel-configure.log)
+          REF="${{ github.ref_name }}"
+          echo "=== POSTing configure log to repo (branch $REF) ==="
+          curl -sS -X POST \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/contents/kernel-configure-diagnostic.log?ref=${REF}" \
+            -d "{\"message\":\"diag: kernel configure failure log\",\"content\":\"${B64}\"}"
+          echo "=== API response above ==="
 
       - name: Build zImage, DTB and modules
         run: |

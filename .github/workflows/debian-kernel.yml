@@ -10,6 +10,8 @@ jobs:
     name: Build Debian kernel + initramfs + modules
     runs-on: ubuntu-22.04
     timeout-minutes: 90
+    permissions:
+      contents: write
     steps:
       - name: Checkout workspace
         uses: actions/checkout@v4
@@ -98,7 +100,7 @@ jobs:
             -H "Authorization: Bearer ${GITHUB_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${GITHUB_REPOSITORY}/contents/kernel-configure-diagnostic.log?ref=${REF}" \
-            -d "{\"message\":\"diag: kernel configure log\",\"content\":\"${B64}\"}"
+            -d "{\"message\":\"diag: kernel configure log\",\"content\":\"${B64}\"}" || echo "API_PUSH_FAILED"
           echo "=== API response above ==="
           if grep -q "OLDDEFCONFIG_FAILED\|DEFCONFIG_FAILED" /tmp/kernel-configure.log; then
             echo "CONFIGURE FAILED - see diagnostic log"

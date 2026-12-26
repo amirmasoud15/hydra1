@@ -1,0 +1,29 @@
+=== make defconfig ===
+make[1]: arm-linux-gnueabihf-gcc: No such file or directory
+  HOSTCC  scripts/basic/fixdep
+  HOSTCC  scripts/kconfig/conf.o
+  HOSTCC  scripts/kconfig/confdata.o
+  HOSTCC  scripts/kconfig/expr.o
+  LEX     scripts/kconfig/lexer.lex.c
+  YACC    scripts/kconfig/parser.tab.[ch]
+  HOSTCC  scripts/kconfig/lexer.lex.o
+  HOSTCC  scripts/kconfig/menu.o
+  HOSTCC  scripts/kconfig/parser.tab.o
+  HOSTCC  scripts/kconfig/preprocess.o
+  HOSTCC  scripts/kconfig/symbol.o
+  HOSTCC  scripts/kconfig/util.o
+  HOSTLD  scripts/kconfig/conf
+scripts/Kconfig.include:40: C compiler 'arm-linux-gnueabihf-gcc' not found
+make[2]: *** [scripts/kconfig/Makefile:102: i9082_debian_defconfig] Error 1
+make[1]: *** [/home/runner/work/hydra1/hydra1/kernel/Makefile:718: i9082_debian_defconfig] Error 2
+make: *** [Makefile:242: __sub-make] Error 2
+DEFCONFIG_FAILED code=2
+=== defconfig exit done ===
+=== make olddefconfig ===
+make[1]: arm-linux-gnueabihf-gcc: No such file or directory
+scripts/Kconfig.include:40: C compiler 'arm-linux-gnueabihf-gcc' not found
+make[2]: *** [scripts/kconfig/Makefile:85: olddefconfig] Error 1
+make[1]: *** [/home/runner/work/hydra1/hydra1/kernel/Makefile:718: olddefconfig] Error 2
+make: *** [Makefile:242: __sub-make] Error 2
+OLDDEFCONFIG_FAILED code=2
+=== olddefconfig exit done ===

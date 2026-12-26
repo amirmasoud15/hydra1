@@ -1,0 +1,93 @@
+name: Build Debian Kernel (GT-I9082 / BCM28155)
+
+on:
+  push:
+    branches: [ "arena/**" ]
+  workflow_dispatch:
+
+jobs:
+  build-kernel:
+    name: Build Debian kernel + initramfs + modules
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout workspace
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-arm-linux-gnueabihf \
+            bison \
+            flex \
+            dtc \
+            cpio \
+            gzip \
+            xz-utils \
+            file \
+            bc
+
+      - name: Clone kernel source
+        run: |
+          git clone --depth 1 https://github.com/i9082-6-12/android_kernel_samsung_BCM28155.git kernel
+          cd kernel
+          git fetch --depth 1 origin los23.2
+          git checkout FETCH_HEAD
+
+      - name: Apply Debian defconfig
+        run: |
+          cd kernel
+          cp ../debian/i9082_debian_defconfig arch/arm/configs/i9082_debian_defconfig
+
+      - name: Patch DTS bootargs for Debian
+        run: |
+          cd kernel
+          sed -i 's|bootargs = "androidboot.*panic=5";|bootargs = "console=ttyS0,115200 root=/dev/mmcblk0p2 rootfstype=ext4 rw ramoops.mem_address=0xde940000 ramoops.mem_size=0x80000 ramoops.console_size=0x40000 ramoops.record_size=0x20000 ramoops.pmsg_size=0x10000 ramoops.mem_type=1 panic=5";|' \
+            arch/arm/boot/dts/broadcom/bcm28155-samsung-i9082.dts
+          grep -n "bootargs" arch/arm/boot/dts/broadcom/bcm28155-samsung-i9082.dts
+
+      - name: Configure kernel
+        run: |
+          cd kernel
+          make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- i9082_debian_defconfig
+          make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- olddefconfig
+
+      - name: Build zImage, DTB and modules
+        run: |
+          cd kernel
+          make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- -j$(nproc) zImage dtbs modules
+
+      - name: Build initramfs
+        run: |
+          cd debian/initramfs
+          arm-linux-gnueabihf-gcc -static -O2 -s init.c -o init
+          mkdir -p root
+          cp init root/init
+          chmod 755 root/init
+          (cd root && find . | cpio -o -H newc | gzip > ../initramfs.cpio.gz)
+          ls -la ../initramfs.cpio.gz
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p artifacts
+          cp kernel/arch/arm/boot/zImage artifacts/
+          cp kernel/arch/arm/boot/dts/broadcom/bcm28155-samsung-i9082.dtb artifacts/
+          cp debian/initramfs/initramfs.cpio.gz artifacts/
+          (cd kernel && make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- modules_install INSTALL_MOD_PATH=/home/runner/work/hydra1/hydra1/artifacts/modules) || true
+          ls -laR artifacts | head -60
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: debian-kernel-i9082
+          path: artifacts/
+          retention-days: 30
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: kernel/.config
+          if-no-files-found: ignore

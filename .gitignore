@@ -1,0 +1,17 @@
+# Build artifacts and local-only tooling (never commit these)
+android_kernel_samsung_BCM28155/
+toolchain/
+*.o
+*.ko
+*.mod
+*.mod.c
+*.cmd
+.config
+.config.old
+vmlinux
+zImage
+*.dtb
+arch/arm/boot/
+arch/arm/configs/*.config
+debian/rootfs/
+debian/build/

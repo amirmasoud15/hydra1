@@ -14,12 +14,20 @@ jobs:
       - name: Checkout workspace
         uses: actions/checkout@v4
 
-      - name: Install build dependencies (capture log)
+      - name: Install build dependencies (diagnostic capture)
         run: |
           {
-            sudo apt-get update
-            echo "=== apt-get update finished with code $? ==="
-            sudo apt-get install -y \
+            echo "=== os-release ==="
+            cat /etc/os-release
+            echo "=== whoami ==="
+            whoami
+            echo "=== sudo check ==="
+            sudo -n true && echo "sudo OK" || echo "sudo FAILED"
+            echo "=== apt-get update ==="
+            sudo apt-get update -o Acquire::Retries=3
+            echo "=== update exit: $? ==="
+            echo "=== apt-get install ==="
+            sudo apt-get install -y -o Acquire::Retries=3 \
               gcc-arm-linux-gnueabihf \
               bison \
               flex \
@@ -29,17 +37,25 @@ jobs:
               xz-utils \
               file \
               bc
-            echo "=== apt-get install finished with code $? ==="
+            echo "=== install exit: $? ==="
           } > /tmp/apt-install.log 2>&1
           cat /tmp/apt-install.log
 
-      - name: Upload apt log (diagnostic)
+      - name: Report apt result (push log to repo on failure)
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: apt-install-log
-          path: /tmp/apt-install.log
-          if-no-files-found: ignore
+        run: |
+          if command -v arm-linux-gnueabihf-gcc >/dev/null 2>&1; then
+            echo "Toolchain installed successfully"
+            exit 0
+          fi
+          echo "Toolchain NOT installed - pushing diagnostic log to repo"
+          cp /tmp/apt-install.log debian-apt-diagnostic.log
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add debian-apt-diagnostic.log
+          git commit -m "diag: capture apt install failure log"
+          git push
+          exit 1
 
       - name: Clone kernel source
         run: |

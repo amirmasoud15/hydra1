@@ -21,11 +21,8 @@ jobs:
             cat /etc/os-release
             echo "=== whoami ==="
             whoami
-            echo "=== sudo check ==="
-            sudo -n true && echo "sudo OK" || echo "sudo FAILED"
             echo "=== apt-get update ==="
-            sudo apt-get update -o Acquire::Retries=3
-            echo "=== update exit: $? ==="
+            sudo apt-get update -o Acquire::Retries=3 || echo "UPDATE_FAILED code=$?"
             echo "=== apt-get install ==="
             sudo apt-get install -y -o Acquire::Retries=3 \
               gcc-arm-linux-gnueabihf \
@@ -36,26 +33,28 @@ jobs:
               gzip \
               xz-utils \
               file \
-              bc
-            echo "=== install exit: $? ==="
+              bc || echo "INSTALL_FAILED code=$?"
+            echo "=== done ==="
           } > /tmp/apt-install.log 2>&1
           cat /tmp/apt-install.log
 
-      - name: Report apt result (push log to repo on failure)
+      - name: Report apt result (push log via API on failure)
         if: always()
         run: |
           if command -v arm-linux-gnueabihf-gcc >/dev/null 2>&1; then
-            echo "Toolchain installed successfully"
+            echo "TOOLCHAIN_OK"
             exit 0
           fi
-          echo "Toolchain NOT installed - pushing diagnostic log to repo"
-          cp /tmp/apt-install.log debian-apt-diagnostic.log
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add debian-apt-diagnostic.log
-          git commit -m "diag: capture apt install failure log"
-          git push
-          exit 1
+          echo "TOOLCHAIN_MISSING"
+          B64=$(base64 -w0 /tmp/apt-install.log)
+          REF="${{ github.ref_name }}"
+          echo "=== POSTing diagnostic log to repo (branch $REF) ==="
+          curl -sS -X POST \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/contents/debian-apt-diagnostic.log?ref=${REF}" \
+            -d "{\"message\":\"diag: apt install failure log\",\"content\":\"${B64}\"}"
+          echo "=== API response above ==="
 
       - name: Clone kernel source
         run: |

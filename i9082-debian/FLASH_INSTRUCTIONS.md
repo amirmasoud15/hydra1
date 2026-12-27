@@ -58,7 +58,7 @@ If the phone names the removable disk `mmcblk1`, its corresponding partition is 
 An advanced manual extraction is possible only after verifying the rootfs archive hash. For TWRP reuse, also create the provenance marker after extraction:
 
 ```sh
-printf '%s\n' 'e1afea7f9ebee938935a92f960cec09245a8c6f51c160bbf499ceb6fdbb412b2' \
+printf '%s\n' 'a6bf83afb3ac15882067db275720039b32563884b49db23fc75aea118339fb9d' \
   > /mnt/i9082-root/etc/i9082-debian-rootfs.sha256
 ```
 

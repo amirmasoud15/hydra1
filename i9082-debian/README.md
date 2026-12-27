@@ -1,27 +1,31 @@
 # GT-I9082 Debian ARMhf artifact set
 
 Target: **Samsung GT-I9082 (not GT-I9082L)**  
-Status: **artifact preparation and static verification completed; installation and hardware boot validation are not completed.**
+Status: **artifact preparation and static/mock verification completed; installation and hardware boot validation are not completed.**
+
+The supplied identifier/layout is `410a989a94421100`; it has not been independently verified on a physical device. No flashing, partition write, or hardware boot test has been performed by this artifact preparation.
 
 ## Files
 
 - `debian-12.15-arm32v7-i9082-rootfs.tar.gz` — Debian 12.15 ARM32v7/armhf root filesystem with a generic rescue init, ARM kmod tools, the kernel modules, and versioned boot files. Its boot files were refreshed with the rebuilt kernel and DTB.
 - `zImage-6.12.121-i9082-zhaf-ge369d2554802-dirty` — rebuilt ARM zImage.
-- `zImage-dtb` — the zImage above followed by the complete GT-I9082 DTB. This combined file is for downstream packaging/testing only and is **not** a validated flashable image.
+- `zImage-dtb` — the zImage above followed by the complete GT-I9082 DTB. This combined file is for downstream packaging/testing only and is **not** a separately validated flashable image.
 - `bcm28155-samsung-i9082.dtb` — rebuilt GT-I9082 device tree blob with the clean command line in `/chosen/bootargs`.
-- `initramfs-i9082.cpio.gz` — minimal static ARM BusyBox rescue initramfs. It mounts proc, sysfs, devtmpfs and tmpfs run, logs to kmsg/tty0/console, searches only microSD for an ext4 Debian root, and falls back to a rescue shell. It never formats or writes internal eMMC.
-- `boot-i9082-debian-6.12.121.img` — Android boot image v0 containing `zImage-dtb` and the initramfs, packed with the exact SBL offsets and clean cmdline. Size: `5,222,400` bytes, below the `8,388,608`-byte KERNEL limit.
+- `initramfs-i9082.cpio.gz` — minimal static ARM BusyBox rescue initramfs with a 480×800 black PPM canvas and centered Debian swirl. Its `/dev/fb0` renderer handles 16/24/32-bpp pixels, framebuffer stride, offsets, and bounds checks. It logs the kernel version and root-search/mount/fallback status to tty0, kmsg, and the console. It searches microSD p2 by exact path or `LABEL=DEBIAN_ROOT`; p19 requires the clean-extraction marker described below. Failure enters a rescue shell.
+- `boot-i9082-debian-6.12.121.img` — Android boot image v0 containing `zImage-dtb` and the initramfs, packed with the exact SBL offsets and clean cmdline. Size: **5,246,976 bytes**, below the **8,388,608-byte** KERNEL limit.
+- `GT-I9082-Debian-12.15-Kernel-6.12.121-TWRP.zip` — TWRP shell installer containing the boot image and rootfs archive. It checks device identity and both embedded SHA-256 hashes before writing, preserves/creates the stock KERNEL backup, stages and validates rootfs extraction, and writes only `/dev/block/mmcblk0p5` as the boot target.
+- `GT-I9082-Restore-Stock-Boot-TWRP.zip` — TWRP shell rollback containing only the recovery backend. It verifies `/sdcard/stock_boot_backup_before_debian.img` and its `.sha256` sidecar before restoring that backup to p5, then verifies the restored partition hash.
 - `kernel.config` — configuration used for the rebuild.
 - `los23.2-local.patch` — local source changes used for this build, including the clean DTB bootargs.
 - `KERNEL_CONFIG_AUDIT.md` — requested option audit and command-line configuration notes.
-- `FLASH_INSTRUCTIONS.md` — mandatory stock-boot backup, microSD preparation, KERNEL-only flashing and rollback instructions. No flashing command has been executed.
+- `FLASH_INSTRUCTIONS.md` — TWRP and manual flashing/rollback instructions, including mandatory stock-boot backup and protected-partition warnings.
 - `SHA256SUMS` — checksums for all other files in this directory.
 
 The kernel release is `6.12.121-i9082-zhaf-ge369d2554802-dirty`; the `dirty` suffix reflects the local source edits recorded in the patch.
 
 ## Distribution
 
-These artifacts are distributed through the `arena/e1732665-hydra1` branch in `amirmasoud15/hydra1`. The GitHub draft release is not used for distribution of these branch-pushed files.
+These artifacts are distributed through the `arena/e1732665-hydra1` branch in `amirmasoud15/hydra1`. The GitHub draft release is not used for distribution of these branch-pushed files and has not been modified.
 
 ## Root filesystem contents and limitations
 
@@ -35,18 +39,32 @@ The staged rootfs adds:
 - 53 compiled modules and depmod-generated indexes under `/usr/lib/modules/6.12.121-i9082-zhaf-ge369d2554802-dirty` (also accessible through `/lib/modules`).
 - Versioned `zImage` and DTB files under `/boot`, refreshed with the clean-cmdline rebuild.
 
-This is a **minimal rescue rootfs**, not a full systemd/desktop installation. The base has 88 packages and does not include systemd, ifupdown, NetworkManager, or a full network configuration. Those can be added after a working boot or by using a fuller Debian rootfs. No Android partition has been modified by these artifacts.
+This is a **minimal rescue rootfs**, not a full systemd/desktop installation. The base has 88 packages and does not include systemd, ifupdown, NetworkManager, or a full network configuration. Those can be added after a working boot or by using a fuller Debian rootfs.
+
+## Clean-extraction and target rules
+
+The installer writes a rootfs provenance file, `/etc/i9082-debian-rootfs.sha256`, after a successful staged extraction and init check. Its value is the rootfs archive SHA-256:
+
+```text
+407271754586743ca3b5c7912dff6ff1b463c45d53f78258f8e67e206302e85b
+```
+
+An existing root is reused only when that marker and an executable init are present. A nonempty target without the marker is refused; the installer does not overwrite an Android system or an arbitrary partial root. New installations require an empty ext4 target (apart from `lost+found`), at least 512 MiB free on the target, and at least 192 MiB free in recovery `/tmp` for staging.
+
+microSD p2 is preferred. `LABEL=DEBIAN_ROOT` is accepted only when it resolves to `/dev/block/mmcblk1p2` or `/dev/mmcblk1p2`; a label on another partition aborts. If microSD p2 is absent or unusable, p19 is considered only with clear `ui_print` warnings and the same unmounted/`ro,noload`/empty-or-marked checks. p19 is **never** a boot-image target. The boot writer accepts only `/dev/block/mmcblk0p5`.
+
+The protected internal partitions are p1/p4 (cal/RF_CAL), p6 (RECOVERY), p7 (modem), p9/p10 (SBL1/SBL2), p11 (PARAM), p17 (efs), p18 (cache/CSC), p20 (HIDDEN), and p21 (userdata). They are never boot targets.
 
 ## Kernel and device-tree notes
 
 - Source: `los23.2`, commit `e369d2554802f99ec357a4e8c9f68615c0ba8852`.
-- Toolchain: GCC 14.2.0 and GNU binutils 2.40; Zig 0.14.1/musl was used for the static ARM kmod and minimal BusyBox utilities.
+- Toolchain: GCC 14.2.0 and GNU binutils 2.40; Zig 0.14.1/musl was used for the static ARM utilities.
 - `CONFIG_ARCH_MULTIPLATFORM=y` was retained as requested.
 - `CONFIG_CMDLINE=""`; no root partition or legacy memory argument was guessed.
 - The final configuration uses `CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_FROM_BOOTLOADER=y`, with `CMDLINE_EXTEND` disabled, so bootloader arguments take precedence instead of being appended to the DTB arguments.
 - The GT-I9082 DTB `/chosen/bootargs` and the boot image cmdline are both exactly `console=ttyS0,115200n8 earlycon rootwait`.
 - The DTB identifies `Samsung Galaxy Grand Duos (GT-I9082)` and retains `stdout-path = "serial0:115200n8"`.
-- Legacy `vc-cma-mem`, `mem=832M@...`, `androidboot.*`, and `buildvariant` arguments are not used. The DTB does **not** contain a Debian root-device argument; the initramfs discovers the microSD root instead.
+- Legacy `vc-cma-mem`, `mem=832M@...`, `androidboot.*`, and `buildvariant` arguments are not used. The DTB does **not** contain a Debian root-device argument; the initramfs discovers the root instead.
 
 ## Verification performed
 
@@ -54,18 +72,23 @@ This is a **minimal rescue rootfs**, not a full systemd/desktop installation. Th
 - The base contained 694 ELF files; all were ARM and hard-float ABI.
 - The final rootfs archive preserved numeric ownership and its symlink set matched the staging rootfs; no host-specific symlink target was introduced.
 - The ARM kmod utility is a static, non-PIE ELF32 ARM hard-float executable with no dynamic interpreter.
-- The minimal BusyBox is a static, non-PIE ELF32 ARM hard-float executable with no dynamic section; the initramfs contains root-owned device nodes and the required applet links.
+- The minimal BusyBox includes `uname` and is a static, non-PIE ELF32 ARM hard-float executable with no dynamic section; the initramfs contains root-owned device nodes and the required applet links.
+- The splash renderer is a static ARM hard-float executable without an interpreter. The embedded PPM is binary P6, 480×800, with a black background and centered swirl; framebuffer arithmetic and pixel bounds are checked in source.
 - All 53 modules and depmod indexes were installed; `modules.dep`, aliases, symbols, and binary indexes are present.
 - The DTB was decompiled and checked for the exact GT-I9082 model and clean bootargs.
 - `vmlinux`, `Image`, and `zImage` linked successfully with GNU binutils.
 - `zImage-dtb` was checked byte-for-byte as zImage followed by DTB.
-- The boot image passed an independent header/payload check: `ANDROID!` magic, header v0, exact SBL addresses/offsets, clean cmdline, exact kernel/ramdisk payloads, and size below 8 MiB.
+- The boot image passed an independent header/payload check: `ANDROID!` magic, header v0, exact SBL addresses/offsets, clean cmdline, exact kernel/ramdisk payloads, and size below 8 MiB. `unpackbootimg` payload comparisons also passed.
+- Both TWRP ZIPs passed `unzip -t`; their extracted shell backends and dummy `updater-script` passed `sh -n`. ZIP payload hashes match the standalone boot image and rootfs archive.
+- Isolated mock recovery tests passed for valid microSD installation and restore, marked-root reuse, empty p19 fallback, nonempty/mounted p19 refusal, GT-I9082L identity rejection, embedded-hash mismatch refusal, and non-p2 label refusal. These are not hardware tests.
 
 ## Required before installation
 
-No hardware boot test or validated installer is included. Before replacing Android, read `FLASH_INSTRUCTIONS.md` and:
+No hardware boot test or on-device TWRP validation is included. Before replacing Android, read `FLASH_INSTRUCTIONS.md` and:
 
-1. Obtain and verify a full `stock_boot.img` backup of `/dev/block/mmcblk0p5`; keep safe copies off the device.
-2. Prepare the microSD ext4 root and verify the actual GT-I9082 recovery/root-shell access.
-3. Flash only `/dev/block/mmcblk0p5`, never recovery, efs, system, cache, HIDDEN, or userdata.
-4. Perform a boot test on the GT-I9082 and use the documented rollback if it fails. Do not infer a boot partition from the GT-I9082L or flash these files blindly.
+1. Confirm the physical device is GT-I9082, not GT-I9082L, and verify the actual recovery/root-shell device layout.
+2. Keep a verified full stock KERNEL backup and safe copies off the device. The installer creates `/sdcard/stock_boot_backup_before_debian.img` and a `.sha256` sidecar only when no valid backup exists; it refuses to overwrite an invalid existing backup.
+3. Prepare microSD p2 as ext4, or let the installer extract into an empty p2. Do not use a label on another partition as an implicit target.
+4. Use the guarded p19 fallback only for an unmounted empty target or a previously marked clean installation. Do not attempt to overwrite a normal Android system partition.
+5. Flash only `/dev/block/mmcblk0p5` through the supplied installer or the documented manual procedure. Never flash recovery, efs, modem, SBL, PARAM, cache/CSC, HIDDEN, or userdata.
+6. Perform a boot test on the GT-I9082 and use the documented rollback if it fails. Do not infer a boot partition from the GT-I9082L or flash these files blindly.

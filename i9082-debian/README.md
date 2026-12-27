@@ -12,7 +12,7 @@ The supplied identifier/layout is `410a989a94421100`; it has not been independen
 - `zImage-dtb` — the zImage above followed by the complete GT-I9082 DTB. This combined file is for downstream packaging/testing only and is **not** a separately validated flashable image.
 - `bcm28155-samsung-i9082.dtb` — rebuilt GT-I9082 device tree blob with the clean command line in `/chosen/bootargs`.
 - `initramfs-i9082.cpio.gz` — minimal static ARM BusyBox rescue initramfs with a 480×800 black PPM canvas and centered Debian swirl. Its `/dev/fb0` renderer handles 16/24/32-bpp pixels, framebuffer stride, offsets, and bounds checks. It logs the kernel version and root-search/mount/fallback status to tty0, kmsg, and the console. It searches microSD p2 by exact path or `LABEL=DEBIAN_ROOT`; p19 requires the clean-extraction marker described below. Failure enters a rescue shell.
-- `boot-i9082-debian-6.12.121.img` — Android boot image v0 containing `zImage-dtb` and the initramfs, packed with the exact SBL offsets and clean cmdline. Size: **5,718,016 bytes**, below the **8,388,608-byte** KERNEL limit.
+- `boot-i9082-debian-6.12.121.img` — Android boot image v0 containing `zImage-dtb` and the initramfs, packed with the exact SBL offsets and clean cmdline. Size: **5,738,496 bytes**, below the **8,388,608-byte** KERNEL limit.
 - `GT-I9082-Debian-12.15-Kernel-6.12.121-TWRP.zip` — TWRP shell installer containing the boot image and rootfs archive. It checks device identity and both embedded SHA-256 hashes before writing, preserves/creates the stock KERNEL backup, stages and validates rootfs extraction, and writes only `/dev/block/mmcblk0p5` as the boot target.
 - `GT-I9082-Restore-Stock-Boot-TWRP.zip` — TWRP shell rollback containing only the recovery backend. It verifies `/sdcard/stock_boot_backup_before_debian.img` and its `.sha256` sidecar before restoring that backup to p5, then verifies the restored partition hash.
 - `kernel.config` — configuration used for the rebuild.
@@ -46,7 +46,7 @@ This is a **minimal rescue rootfs**, not a full systemd/desktop installation. Th
 The installer writes a rootfs provenance file, `/etc/i9082-debian-rootfs.sha256`, after a successful staged extraction and init check. Its value is the rootfs archive SHA-256:
 
 ```text
-1554665ced51e0442116a2cdad2f02a8bd91f95e0c5be3bb77a58d2efb66e7d4
+e1afea7f9ebee938935a92f960cec09245a8c6f51c160bbf499ceb6fdbb412b2
 ```
 
 An existing root is reused only when that marker and an executable init are present. A nonempty target without the marker is refused; the installer does not overwrite an Android system or an arbitrary partial root. New installations require an empty ext4 target (apart from `lost+found`), at least 512 MiB free on the target, and at least 192 MiB free in recovery `/tmp` for staging.
@@ -76,7 +76,7 @@ The protected internal partitions are p1/p4 (cal/RF_CAL), p6 (RECOVERY), p7 (mod
 - The splash renderer is a static ARM hard-float executable without an interpreter. The embedded PPM is binary P6, 480×800, with a black background and centered swirl; framebuffer arithmetic and pixel bounds are checked in source.
 - All 53 modules and depmod indexes were installed; `modules.dep`, aliases, symbols, and binary indexes are present.
 - The DTB was decompiled and checked for the exact GT-I9082 model and clean bootargs.
-- The final kernel was rebuilt from `los23.2` at `e369d2554802f99ec357a4e8c9f68615c0ba8852` plus `los23.2-local.patch` with GCC 14.2.0 and GNU binutils 2.40 (the `vmlinux` banner records both). Its configuration is the tracked baseline with only `CONFIG_FB=y` and `CONFIG_FB_DEVICE=y` enabled (DRM/Kona and `CONFIG_INIT_STACK_ALL_ZERO=y` retained); the rootfs was repacked by streaming the previous archive and replacing only the `/boot` payloads and module tree, preserving every other entry's metadata and contents, including the static device nodes.
+- The final kernel was rebuilt from `los23.2` at `e369d2554802f99ec357a4e8c9f68615c0ba8852` plus `los23.2-local.patch` with GCC 14.2.0 and GNU binutils 2.40 (the `vmlinux` banner records both). Its configuration is the tracked baseline with `CONFIG_FB=y`/`CONFIG_FB_DEVICE=y` enabled (DRM/Kona and `CONFIG_INIT_STACK_ALL_ZERO=y` retained) plus the USB gadget/network set enabled as built-ins — `CONFIG_USB_GADGET=y`, `CONFIG_USB_DWC2=y` with `CONFIG_USB_DWC2_DUAL_ROLE=y`, `CONFIG_CONFIGFS_FS=y`, `CONFIG_USB_CONFIGFS=y` with `SERIAL`/`ACM`/`NCM`/`ECM`/`RNDIS` all `=y`, `CONFIG_NET=y`, `CONFIG_INET=y`, `CONFIG_UNIX=y`, `CONFIG_PACKET=y`, `CONFIG_TTY=y`, `CONFIG_UNIX98_PTYS=y`, `CONFIG_DEVTMPFS=y` and `CONFIG_DEVTMPFS_MOUNT=y` — each verified still `=y` after `olddefconfig` with the cross GCC 14.2.0; the rootfs was repacked by streaming the previous archive and replacing only the `/boot` payloads and module tree, preserving every other entry's metadata and contents, including the static device nodes.
 - `vmlinux`, `Image`, and `zImage` linked successfully with GNU binutils.
 - `zImage-dtb` was checked byte-for-byte as zImage followed by DTB.
 - The boot image passed an independent header/payload check: `ANDROID!` magic, header v0, exact SBL addresses/offsets, clean cmdline, exact kernel/ramdisk payloads, and size below 8 MiB. `unpackbootimg` payload comparisons also passed.

@@ -27,7 +27,7 @@ from pathlib import Path
 p = Path('boot-i9082-debian-6.12.121.img')
 data = p.read_bytes()
 assert data[:8] == b'ANDROID!', 'not an Android boot image'
-assert len(data) == 5_246_976, 'unexpected boot image size'
+assert len(data) == 5_738_496, 'unexpected boot image size'
 assert len(data) <= 8_388_608, 'boot image exceeds KERNEL partition'
 assert data[64:64+512].split(b'\0', 1)[0] == b'console=ttyS0,115200n8 earlycon rootwait'
 print('ANDROID! header, size, and cmdline: OK', len(data), 'bytes')
@@ -58,7 +58,7 @@ If the phone names the removable disk `mmcblk1`, its corresponding partition is 
 An advanced manual extraction is possible only after verifying the rootfs archive hash. For TWRP reuse, also create the provenance marker after extraction:
 
 ```sh
-printf '%s\n' '1554665ced51e0442116a2cdad2f02a8bd91f95e0c5be3bb77a58d2efb66e7d4' \
+printf '%s\n' 'e1afea7f9ebee938935a92f960cec09245a8c6f51c160bbf499ceb6fdbb412b2' \
   > /mnt/i9082-root/etc/i9082-debian-rootfs.sha256
 ```
 

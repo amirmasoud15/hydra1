@@ -21,8 +21,16 @@ Configuration source: `kernel.config` in this directory (copied from the success
 | `CONFIG_USB_LIBCOMPOSITE` | `y` | Present. |
 | `CONFIG_USB_CONFIGFS` | `y` | Present. |
 | `CONFIG_USB_CONFIGFS_MASS_STORAGE` | not set | Optional USB mass-storage function is not enabled; it is not needed by the rescue initramfs. |
-| `CONFIG_USB_CONFIGFS_SERIAL` | not set | Optional USB serial function is not enabled; use the serial console for rescue unless this is enabled and configured separately. |
-| `CONFIG_USB_CONFIGFS_ACM` | not set | Optional USB ACM function is not enabled; not required for the rescue initramfs. |
+| `CONFIG_USB_CONFIGFS_SERIAL` | `y` | Present (built-in). USB serial gadget function available via configfs (`CONFIG_USB_F_SERIAL=y`, `CONFIG_USB_U_SERIAL=y`). |
+| `CONFIG_USB_CONFIGFS_ACM` | `y` | Present (built-in). USB ACM gadget function available via configfs (`CONFIG_USB_F_ACM=y`). |
+| `CONFIG_USB_CONFIGFS_NCM` | `y` | Present (built-in). USB NCM network gadget function available via configfs (`CONFIG_USB_F_NCM=y`, `CONFIG_USB_U_ETHER=y`). |
+| `CONFIG_USB_CONFIGFS_ECM` | `y` | Present (built-in). USB ECM network gadget function available via configfs (`CONFIG_USB_F_ECM=y`). |
+| `CONFIG_USB_CONFIGFS_RNDIS` | `y` | Present (built-in). USB RNDIS network gadget function available via configfs (`CONFIG_USB_F_RNDIS=y`). |
+| `CONFIG_USB_DWC2` | `y` | Present. |
+| `CONFIG_USB_DWC2_DUAL_ROLE` | `y` | Present. DWC2 runs in dual-role (OTG) mode; the peripheral side is driven through configfs. |
+| `CONFIG_CONFIGFS_FS` | `y` | Present. |
+| `CONFIG_NET`, `CONFIG_INET`, `CONFIG_UNIX`, `CONFIG_PACKET` | `y` | Present. Networking core, IPv4, Unix-domain and packet sockets are built in. |
+| `CONFIG_TTY`, `CONFIG_UNIX98_PTYS` | `y` | Present. |
 
 Additional relevant options are `CONFIG_DEVTMPFS=y`, `CONFIG_DEVTMPFS_MOUNT=y`, and `CONFIG_SERIAL_8250_CONSOLE=y`.
 
@@ -46,4 +54,4 @@ Thus the bootloader arguments take precedence when supplied, and the same clean 
 
 ## Result
 
-No missing critical option was found for the requested serial-console, initramfs, ext4, MMC, and microSD rescue path after the rebuild. The optional display and USB-function limitations above remain. This is a static configuration audit; no hardware boot test has been performed.
+No missing critical option was found for the requested serial-console, initramfs, ext4, MMC, and microSD rescue path after the rebuild. The display limitation above remains. The USB serial/ACM/NCM/ECM/RNDIS gadget functions are now enabled as built-ins (`=y`) and available through configfs; USB mass storage remains disabled. Every option listed here was confirmed still enabled after `olddefconfig` with the cross compiler, and the kernel was rebuilt from this configuration. This is a static configuration audit; no hardware boot test has been performed.

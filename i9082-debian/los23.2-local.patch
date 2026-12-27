@@ -1,0 +1,120 @@
+diff --git a/arch/arm/boot/compressed/head.S b/arch/arm/boot/compressed/head.S
+index 1e065664a..1658ab9c1 100644
+--- a/arch/arm/boot/compressed/head.S
++++ b/arch/arm/boot/compressed/head.S
+@@ -935,8 +935,8 @@ __armv7_mmu_dcache_inv_cont:
+ 		add	r0, r0, #4		@ r0 = set shift bits
+ __armv7_mmu_dcache_inv_way_set_loop:
+ 		mov	r9, r10, lsl #1		@ factor level into r9
+-		orr	r9, r1, lsl r0		@ factor set into r9
+-		orr	r9, r2, lsl r3		@ factor way into r9
++		orr	r9, r9, r1, lsl r0	@ factor set into r9
++		orr	r9, r9, r2, lsl r3	@ factor way into r9
+ 		mcr	p15, 0, r9, c7, c6, 2	@ invalidate by set/way
+ 		cmp	r1, #0			@ check for end of set count
+ 		subne	r1, r1, #1		@ decrement set, if not zero
+diff --git a/arch/arm/boot/dts/broadcom/bcm28155-samsung-i9082.dts b/arch/arm/boot/dts/broadcom/bcm28155-samsung-i9082.dts
+index 44b6d92ba..8ce0aec76 100644
+--- a/arch/arm/boot/dts/broadcom/bcm28155-samsung-i9082.dts
++++ b/arch/arm/boot/dts/broadcom/bcm28155-samsung-i9082.dts
+@@ -32,7 +32,6 @@ aliases {
+ 
+ 	chosen {
+ 		stdout-path = "serial0:115200n8";
+-		bootargs = "androidboot.hardware=capri androidboot.boot_devices=3f190000.mmc androidboot.selinux=permissive androidboot.init_fatal_panic=true firmware_class.path=/vendor/firmware printk.devkmsg=on ramoops.mem_address=0xde940000 ramoops.mem_size=0x80000 ramoops.console_size=0x40000 ramoops.record_size=0x20000 ramoops.pmsg_size=0x10000 ramoops.mem_type=1 panic=5";
+ 	};
+ 
+ 	firmware {
+diff --git a/arch/arm/include/asm/current.h b/arch/arm/include/asm/current.h
+index 5225cb1c8..eabbe17ce 100644
+--- a/arch/arm/include/asm/current.h
++++ b/arch/arm/include/asm/current.h
+@@ -18,12 +18,16 @@ static __always_inline __attribute_const__ struct task_struct *get_current(void)
+ {
+ 	struct task_struct *cur;
+ 
+-#if __has_builtin(__builtin_thread_pointer) && defined(CONFIG_CURRENT_POINTER_IN_TPIDRURO)
++#if !defined(__clang__) && __has_builtin(__builtin_thread_pointer) && defined(CONFIG_CURRENT_POINTER_IN_TPIDRURO)
+ 	/*
+ 	 * Use the __builtin helper when available - this results in better
+ 	 * code, especially when using GCC in combination with the per-task
+ 	 * stack protector, as the compiler will recognize that it needs to
+ 	 * load the TLS register only once in every function.
++	 *
++	 * Clang lowers this builtin to an external __aeabi_read_tp call on
++	 * ARM, which is not provided by the kernel.  Use the CP15 inline
++	 * assembly below instead; it reads the TPIDRURO register directly.
+ 	 */
+ 	cur = __builtin_thread_pointer();
+ #elif defined(CONFIG_CURRENT_POINTER_IN_TPIDRURO) || defined(CONFIG_SMP)
+diff --git a/drivers/char/broadcom/modem/ipc/ipc_bufferpool.c b/drivers/char/broadcom/modem/ipc/ipc_bufferpool.c
+index 2cf4e987f..cb85d8c66 100755
+--- a/drivers/char/broadcom/modem/ipc/ipc_bufferpool.c
++++ b/drivers/char/broadcom/modem/ipc/ipc_bufferpool.c
+@@ -101,7 +101,9 @@ IPC_BufferPool IPC_CreateBufferPoolWithDescriptor(
+ 		return 0;
+ 	}
+ 
+-	if (!IPC_SmEndpointInfo(SourceEndpointId)) {
++	if (SourceEndpointId <= IPC_EP_None ||
++	    SourceEndpointId >= IPC_EndpointId_Count ||
++	    !IPC_SmIsEndpointRegistered(SourceEndpointId)) {
+ 		IPC_TRACE(IPC_Channel_Error, "IPC_CreateBufferPool",
+ 			  "Invalid Source Endpoint %d",
+ 			  SourceEndpointId, 0, 0, 0);
+diff --git a/drivers/char/broadcom/modem/security/security.c b/drivers/char/broadcom/modem/security/security.c
+index bdc6e6ddb..44083227e 100755
+--- a/drivers/char/broadcom/modem/security/security.c
++++ b/drivers/char/broadcom/modem/security/security.c
+@@ -687,8 +687,7 @@ static long handle_hdcp_aes_ioc(struct file *filp, unsigned int cmd,
+ 		return -EFAULT;
+ 	}
+ 
+-	if((ioc_param.hdcp_out_string == NULL) ||
+-		(ioc_param.hdcp_string_len > MAX_HDCP_DIGITS) ||
++	if((ioc_param.hdcp_string_len > MAX_HDCP_DIGITS) ||
+ 		(ioc_param.hdcp_string_len < AES_BLOCK_SIZE) ||
+ 		((ioc_param.hdcp_string_len % AES_BLOCK_SIZE) != 0)) {
+ 		pr_err
+diff --git a/drivers/char/broadcom/modem/security/simlockfun.c b/drivers/char/broadcom/modem/security/simlockfun.c
+index 50447cb5a..64d27e88f 100755
+--- a/drivers/char/broadcom/modem/security/simlockfun.c
++++ b/drivers/char/broadcom/modem/security/simlockfun.c
+@@ -495,8 +495,8 @@ static void KRIL_simlock_NVdata_Init(SIMLOCK_NVDATA_t *simlock_nvdata)
+ 			      GetImeiData(SIM_DUAL_FIRST), BCD_IMEI_LEN);
+ 
+ 	simlock_nvdata->phone_lock_setting = PH_SIM_LOCK_OFF;
+-	strncpy(simlock_nvdata->phone_lock_pwd, DEFAULT_PHSIM_LOCK_PWD,
+-		sizeof(DEFAULT_PHSIM_LOCK_PWD));
++	memcpy(simlock_nvdata->phone_lock_pwd, DEFAULT_PHSIM_LOCK_PWD,
++	       sizeof(DEFAULT_PHSIM_LOCK_PWD));
+ }
+ 
+ /******************************************************************************
+diff --git a/drivers/char/broadcom/modem/sysparm/sysparm.c b/drivers/char/broadcom/modem/sysparm/sysparm.c
+index 57f7fa16e..b2022aa86 100755
+--- a/drivers/char/broadcom/modem/sysparm/sysparm.c
++++ b/drivers/char/broadcom/modem/sysparm/sysparm.c
+@@ -39,8 +39,8 @@ static int sysparm_init(void);
+ 
+ static UInt8 *sys_data_dep;
+ static SysparmIndex_t *sysparm_index;
+-volatile static UInt32 *sysparm_ready_ind_ptr;
+-volatile static UInt32 *total_index_ptr;
++static volatile UInt32 *sysparm_ready_ind_ptr;
++static volatile UInt32 *total_index_ptr;
+ 
+ #if !SKELETON_DRIVER
+ static SysAudioParm_t __iomem *audio_parm_table;
+diff --git a/drivers/gpu/drm/broadcom/Kconfig b/drivers/gpu/drm/broadcom/Kconfig
+index 0b173bfbd..862256121 100644
+--- a/drivers/gpu/drm/broadcom/Kconfig
++++ b/drivers/gpu/drm/broadcom/Kconfig
+@@ -6,6 +6,7 @@ config DRM_VC_KONA
+ 	select DRM_KMS_HELPER
+ 	select DRM_GEM_DMA_HELPER
+ 	select DRM_FBDEV_DMA
++	select TRACE_GPU_MEM
+ 	help
+ 	  Modern DRM/KMS atomic display and VC4 V3D 3D proxy driver for
+ 	  Broadcom BCM28155 (Capri/Kona) devices bridging Mesa3D vc4

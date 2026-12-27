@@ -14,12 +14,14 @@ index 1e065664a..1658ab9c1 100644
  		cmp	r1, #0			@ check for end of set count
  		subne	r1, r1, #1		@ decrement set, if not zero
 diff --git a/arch/arm/boot/dts/broadcom/bcm28155-samsung-i9082.dts b/arch/arm/boot/dts/broadcom/bcm28155-samsung-i9082.dts
-index 44b6d92ba..8ce0aec76 100644
+index 44b6d92ba..9a5bc719d 100644
 --- a/arch/arm/boot/dts/broadcom/bcm28155-samsung-i9082.dts
 +++ b/arch/arm/boot/dts/broadcom/bcm28155-samsung-i9082.dts
-@@ -32,7 +32,6 @@ aliases {
+@@ -31,8 +31,8 @@ aliases {
+ 	};
  
  	chosen {
++		bootargs = "console=ttyS0,115200n8 earlycon rootwait";
  		stdout-path = "serial0:115200n8";
 -		bootargs = "androidboot.hardware=capri androidboot.boot_devices=3f190000.mmc androidboot.selinux=permissive androidboot.init_fatal_panic=true firmware_class.path=/vendor/firmware printk.devkmsg=on ramoops.mem_address=0xde940000 ramoops.mem_size=0x80000 ramoops.console_size=0x40000 ramoops.record_size=0x20000 ramoops.pmsg_size=0x10000 ramoops.mem_type=1 panic=5";
  	};

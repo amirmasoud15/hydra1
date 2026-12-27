@@ -9,22 +9,20 @@ jobs:
   build-kernel:
     name: Build Debian kernel + initramfs + modules
     runs-on: ubuntu-22.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     permissions:
       contents: write
     steps:
       - name: Checkout workspace
         uses: actions/checkout@v4
 
-      - name: Install build dependencies (diagnostic capture)
+      - name: Install build dependencies
         run: |
           {
-            echo "=== os-release ==="
-            cat /etc/os-release
-            echo "=== whoami ==="
-            whoami
+            echo "=== os-release ==="; cat /etc/os-release
             echo "=== apt-get update ==="
-            sudo apt-get update -o Acquire::Retries=3 || echo "UPDATE_FAILED code=$?"
+            sudo apt-get update -o Acquire::Retries=3
+            echo "=== update exit: $? ==="
             echo "=== apt-get install ==="
             sudo apt-get install -y -o Acquire::Retries=3 \
               gcc-arm-linux-gnueabihf \
@@ -35,28 +33,20 @@ jobs:
               gzip \
               xz-utils \
               file \
-              bc || echo "INSTALL_FAILED code=$?"
-            echo "=== done ==="
+              bc
+            echo "=== install exit: $? ==="
+            echo "=== which gcc ==="; command -v arm-linux-gnueabihf-gcc || echo "GCC_NOT_FOUND"
           } > /tmp/apt-install.log 2>&1
           cat /tmp/apt-install.log
-
-      - name: Report apt result (push log via API on failure)
-        if: always()
-        run: |
-          if command -v arm-linux-gnueabihf-gcc >/dev/null 2>&1; then
-            echo "TOOLCHAIN_OK"
-            exit 0
+          if ! command -v arm-linux-gnueabihf-gcc >/dev/null 2>&1; then
+            cp /tmp/apt-install.log debian-apt-diagnostic.log
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add debian-apt-diagnostic.log
+            git commit -m "diag: apt install failure log" || true
+            git push || echo "PUSH_FAILED"
+            exit 1
           fi
-          echo "TOOLCHAIN_MISSING"
-          B64=$(base64 -w0 /tmp/apt-install.log)
-          REF="${{ github.ref_name }}"
-          echo "=== POSTing diagnostic log to repo (branch $REF) ==="
-          curl -sS -X POST \
-            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${GITHUB_REPOSITORY}/contents/debian-apt-diagnostic.log?ref=${REF}" \
-            -d "{\"message\":\"diag: apt install failure log\",\"content\":\"${B64}\"}"
-          echo "=== API response above ==="
 
       - name: Clone kernel source
         run: |
@@ -82,28 +72,22 @@ jobs:
           cd kernel
           {
             echo "=== make defconfig ==="
-            make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- i9082_debian_defconfig || echo "DEFCONFIG_FAILED code=$?"
-            echo "=== defconfig exit done ==="
+            make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- i9082_debian_defconfig
+            echo "=== defconfig exit: $? ==="
             echo "=== make olddefconfig ==="
-            make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- olddefconfig || echo "OLDDEFCONFIG_FAILED code=$?"
-            echo "=== olddefconfig exit done ==="
+            make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- olddefconfig
+            echo "=== olddefconfig exit: $? ==="
           } > /tmp/kernel-configure.log 2>&1
           cat /tmp/kernel-configure.log
-
-      - name: Report configure result (push log via git)
-        if: always()
-        run: |
-          cp /tmp/kernel-configure.log kernel-configure-diagnostic.log
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add kernel-configure-diagnostic.log
-          git commit -m "diag: kernel configure log" || echo "NO_COMMIT_NEEDED"
-          git push || echo "PUSH_FAILED"
-          if grep -q "OLDDEFCONFIG_FAILED\|DEFCONFIG_FAILED" /tmp/kernel-configure.log; then
-            echo "CONFIGURE FAILED - see diagnostic log"
+          if ! grep -q "^CONFIG_ARM=" .config; then
+            cp /tmp/kernel-configure.log kernel-configure-diagnostic.log
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add kernel-configure-diagnostic.log
+            git commit -m "diag: kernel configure failure log" || true
+            git push || echo "PUSH_FAILED"
             exit 1
           fi
-          echo "CONFIGURE_OK"
 
       - name: Build zImage, DTB and modules
         run: |
@@ -136,10 +120,10 @@ jobs:
           path: artifacts/
           retention-days: 30
 
-      - name: Upload build log
+      - name: Upload build config
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-log
+          name: build-config
           path: kernel/.config
           if-no-files-found: ignore

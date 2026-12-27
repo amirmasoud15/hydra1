@@ -58,7 +58,7 @@ If the phone names the removable disk `mmcblk1`, its corresponding partition is 
 An advanced manual extraction is possible only after verifying the rootfs archive hash. For TWRP reuse, also create the provenance marker after extraction:
 
 ```sh
-printf '%s\n' '407271754586743ca3b5c7912dff6ff1b463c45d53f78258f8e67e206302e85b' \
+printf '%s\n' '1554665ced51e0442116a2cdad2f02a8bd91f95e0c5be3bb77a58d2efb66e7d4' \
   > /mnt/i9082-root/etc/i9082-debian-rootfs.sha256
 ```
 
@@ -67,9 +67,9 @@ Do not manually extract into a nonempty p19. If p19 is intentionally used as the
 ## 3. Install with the supplied TWRP ZIP
 
 1. Copy `GT-I9082-Debian-12.15-Kernel-6.12.121-TWRP.zip` to storage accessible by TWRP.
-2. Boot TWRP on the verified GT-I9082. The shell `update-binary` checks `ro.product.device`, `ro.product.model`, and `ro.hardware`. It accepts exact case-insensitive identifiers `i9082`, `gt-i9082`, `baffin`, or `capri`; any present mismatch, including GT-I9082L, aborts. Missing properties produce warnings, and no recognizable identity aborts.
+2. Boot TWRP on the verified GT-I9082. The shell `update-binary` checks `ro.product.device`, `ro.product.model`, and `ro.hardware`. It accepts exact case-insensitive identifiers `i9082`, `gt-i9082`, `baffin`, `capri`, or `capri_ss_baffin`; any present mismatch, including GT-I9082L, aborts. Missing properties produce warnings, and no recognizable identity aborts.
 3. Choose **Install** and select the installer ZIP. Its minimal dummy `updater-script` is intentional; the shell backend uses `ui_print` on the recovery output descriptor.
-4. Before any partition write, the script verifies ZIP integrity and the embedded boot-image and rootfs SHA-256 hashes. It then ensures the stock KERNEL backup exists and is valid.
+4. Before any partition write, the script lists the ZIP (BusyBox 1.21 `unzip` has no `-t` test mode) and verifies the embedded boot-image and rootfs SHA-256 hashes by streaming both payloads. It then ensures the stock KERNEL backup exists and is valid.
 5. The script prefers microSD p2 by exact path or accepted label. If p2 is absent or unusable, it clearly reports the guarded p19 fallback. Initial target inspection uses `ro,noload` to avoid ext4 journal replay. A mounted or nonempty unmarked target aborts.
 6. The rootfs is extracted into temporary staging, checked for an executable init and unsafe paths, copied to the empty target, marked, synced, and unmounted. Only after that succeeds does it write the boot image to `/dev/block/mmcblk0p5` and run `sync`.
 7. Reboot only after the installer reports completion. Keep the stock backup and its sidecar safe, and make additional copies off the phone.

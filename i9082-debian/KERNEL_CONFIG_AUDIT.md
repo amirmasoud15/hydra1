@@ -13,7 +13,9 @@ Configuration source: `kernel.config` in this directory (copied from the success
 | `CONFIG_EXT4_FS` | `y` | Present; microSD ext4 root filesystems are supported. |
 | `CONFIG_MMC` | `y` | Present. |
 | `CONFIG_MMC_BLOCK` | `y` | Present; MMC block devices are supported. |
-| `CONFIG_FB_SIMPLE` | absent | This option depends on `CONFIG_FB`, which is not set. `CONFIG_DRM_SIMPLEDRM=y` is used instead. This is not required for the serial rescue path, but framebuffer/display behavior is not hardware-validated. |
+| `CONFIG_FB` | `y` | Present. Enables the legacy framebuffer core (`CONFIG_FB_CORE=y`, also selected by DRM fbdev emulation). |
+| `CONFIG_FB_DEVICE` | `y` | Present. Creates the legacy `/dev/fb*` device nodes used by the initramfs splash renderer on top of the DRM/VCKona display driver. |
+| `CONFIG_FB_SIMPLE` | absent | The simple framebuffer platform driver is not selected; display output uses `CONFIG_DRM_VC_KONA=y` (with `CONFIG_DRM_SIMPLEDRM=y` also present) and DRM fbdev emulation. Framebuffer behavior is not hardware-validated. |
 | `CONFIG_FRAMEBUFFER_CONSOLE` | `y` | Present; actual display output still depends on a working DRM/framebuffer driver and DTB display nodes. |
 | `CONFIG_USB_GADGET` | `y` | Present. |
 | `CONFIG_USB_LIBCOMPOSITE` | `y` | Present. |

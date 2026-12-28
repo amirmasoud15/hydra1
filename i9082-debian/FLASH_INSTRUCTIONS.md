@@ -11,7 +11,7 @@ KERNEL (/boot): /dev/block/mmcblk0p5
 maximum size: 8,388,608 bytes (8 MiB)
 ```
 
-Never write p1/p4 (cal/RF_CAL), p6 (RECOVERY), p7 (modem), p9/p10 (SBL1/SBL2), p11 (PARAM), p17 (efs), p18 (cache/CSC), p20 (HIDDEN), or p21 (userdata). p19 (system) is not a boot target. The new installer permits p19 **only** as a guarded rootfs destination when it is unmounted and empty, or when it is a previously validated marked installation. A normal nonempty Android system partition is refused.
+Never write p1/p4 (cal/RF_CAL), p6 (RECOVERY), p7 (modem), p9/p10 (SBL1/SBL2), p11 (PARAM), p17 (efs), p18 (cache/CSC), p20 (HIDDEN), or p21 (userdata). p19 (system) is not a boot target. The installer uses p19 as the **only** rootfs destination, guarded: p19 must be unmounted and empty, or a previously validated marked installation. microSD rootfs targets are not supported. A normal nonempty Android system partition is refused.
 
 No stock boot backup is included in the repository. A verified full backup is mandatory before proceeding. The installer uses `/sdcard/stock_boot_backup_before_debian.img` and `/sdcard/stock_boot_backup_before_debian.img.sha256`; it never overwrites an invalid existing backup.
 
@@ -42,27 +42,18 @@ console=ttyS0,115200n8 earlycon rootwait quiet loglevel=0 vt.global_cursor_defau
 
 Do not add legacy Samsung 3.0.x arguments such as `vc-cma-mem`, `mem=832M@...`, `androidboot.*`, or `buildvariant`.
 
-## 2. Prepare the microSD root target
+## 2. Prepare the internal p19 root target
 
-The recommended TWRP workflow lets the installer extract the rootfs into an **empty ext4 microSD p2**. An optional filesystem label must be exactly `DEBIAN_ROOT`, and the label is accepted only for `/dev/block/mmcblk1p2` or `/dev/mmcblk1p2` on the phone. Do not use a label on p1 or another partition as an implicit target.
+The installer installs the rootfs **only** on internal p19 (`/dev/block/mmcblk0p19`); microSD is never used. For a fresh installation p19 must be an **empty ext4** filesystem (apart from `lost+found`). To reuse an existing installation, p19 must already contain a marked clean Debian root. A nonempty unmarked p19 is refused and is never overwritten.
 
-**Warning:** formatting or partitioning can destroy the selected microSD. Identify the correct removable disk with `lsblk -o NAME,SIZE,MODEL,TRAN,MOUNTPOINTS`, unplug other disks if possible, and verify the phone's actual device names. Never use `/dev/mmcblk0` or an internal eMMC partition for this preparation step. Use a verified partitioning workflow to create the **second** partition first; a generic one-partition example is not sufficient. After confirming that `PART` is exactly the intended microSD p2 and that formatting it is acceptable, the format command is:
-
-```sh
-PART=/dev/sdX2       # placeholder only; verify before use
-sudo mkfs.ext4 -L DEBIAN_ROOT "$PART"
-```
-
-If the phone names the removable disk `mmcblk1`, its corresponding partition is `mmcblk1p2`; do not confuse host names with the phone's `/dev/mmcblk1p*` names after boot. The installer requires at least 512 MiB free on the target and 192 MiB free in recovery `/tmp` for staging.
-
-An advanced manual extraction is possible only after verifying the rootfs archive hash. For TWRP reuse, also create the provenance marker after extraction:
+**Warning:** making p19 empty destroys whatever is on the Android `system` partition. Confirm `/dev/block/mmcblk0p19` is the intended target, unmount it, and only then wipe/format it. Never format any other internal partition. From the phone's TWRP terminal, for example:
 
 ```sh
-printf '%s\n' '5f66959e92da248b51f2878961e0b4e22f5ad584b878cb195c35dac1d363dde6' \
-  > /mnt/i9082-root/etc/i9082-debian-rootfs.sha256
+umount /dev/block/mmcblk0p19 2>/dev/null || true
+mkfs.ext4 /dev/block/mmcblk0p19
 ```
 
-Do not manually extract into a nonempty p19. If p19 is intentionally used as the guarded fallback, it must be unmounted and empty before the installer extracts, or already contain the same valid marker and an executable init.
+The installer requires at least 512 MiB free on the target and 192 MiB free in recovery `/tmp` for staging.
 
 ## 3. Install with the supplied TWRP ZIP
 
@@ -70,7 +61,7 @@ Do not manually extract into a nonempty p19. If p19 is intentionally used as the
 2. Boot TWRP on the verified GT-I9082. The shell `update-binary` checks `ro.product.device`, `ro.product.model`, and `ro.hardware`. It accepts exact case-insensitive identifiers `i9082`, `gt-i9082`, `baffin`, `capri`, or `capri_ss_baffin`; any present mismatch, including GT-I9082L, aborts. Missing properties produce warnings, and no recognizable identity aborts.
 3. Choose **Install** and select the installer ZIP. Its minimal dummy `updater-script` is intentional; the shell backend uses `ui_print` on the recovery output descriptor.
 4. Before any partition write, the script lists the ZIP (BusyBox 1.21 `unzip` has no `-t` test mode) and verifies the embedded boot-image and rootfs SHA-256 hashes by streaming both payloads. It then ensures the stock KERNEL backup exists and is valid.
-5. The boot script boots p19 (the internal Debian root) first \u2014 inspection-mounted read-only, validated by Debian identity + executable init, then mounted read-write \u2014 and falls back to microSD p2 by exact path or accepted label. No clean-extraction marker is required to boot p19. Initial target inspection uses `ro,noload` to avoid ext4 journal replay. A mounted or nonempty unmarked target aborts.
+5. The boot script boots p19 (the internal Debian root) first — inspection-mounted read-only, validated by Debian identity + executable init, then mounted read-write — microSD is never used. No clean-extraction marker is required to boot p19. Initial target inspection uses `ro,noload` to avoid ext4 journal replay. A mounted or nonempty unmarked target aborts.
 6. The rootfs is extracted into temporary staging, checked for an executable init and unsafe paths, copied to the empty target, marked, synced, and unmounted. Only after that succeeds does it write the boot image to `/dev/block/mmcblk0p5` and run `sync`.
 7. Reboot only after the installer reports completion. Keep the stock backup and its sidecar safe, and make additional copies off the phone.
 
@@ -115,7 +106,7 @@ dd if="$BOOT_IMG" of="$BOOT_DEV" bs=1M conv=fsync
 sync
 ```
 
-Power off and boot the GT-I9082 with the prepared microSD inserted. Watch the serial console. If it does not boot, use the rollback procedure below immediately.
+Power off and boot the GT-I9082. Watch the serial console. If it does not boot, use the rollback procedure below immediately.
 
 ## 6. Restore with the supplied TWRP ZIP
 

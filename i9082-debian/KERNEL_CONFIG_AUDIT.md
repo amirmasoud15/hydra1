@@ -10,7 +10,7 @@ Configuration source: `kernel.config` in this directory (copied from the success
 | `CONFIG_ARM_APPENDED_DTB` | `y` | Present; the DTB is appended to `zImage` as required. |
 | `CONFIG_BLK_DEV_INITRD` | `y` | Present; the external initramfs is supported. |
 | `CONFIG_CMDLINE` | `""` | Present and empty; no legacy command line is compiled into the kernel. |
-| `CONFIG_EXT4_FS` | `y` | Present; microSD ext4 root filesystems are supported. |
+| `CONFIG_EXT4_FS` | `y` | Present; the ext4 root filesystem on internal p19 is supported. |
 | `CONFIG_MMC` | `y` | Present. |
 | `CONFIG_MMC_BLOCK` | `y` | Present; MMC block devices are supported. |
 | `CONFIG_FB` | `y` | Present. Enables the legacy framebuffer core (`CONFIG_FB_CORE=y`, also selected by DRM fbdev emulation). |
@@ -54,4 +54,4 @@ Thus the bootloader arguments take precedence when supplied, and the same clean 
 
 ## Result
 
-No missing critical option was found for the requested serial-console, initramfs, ext4, MMC, and microSD rescue path after the rebuild. The display limitation above remains. The USB serial/ACM/NCM/ECM/RNDIS gadget functions are now enabled as built-ins (`=y`) and available through configfs; USB mass storage remains disabled. Every option listed here was confirmed still enabled after `olddefconfig` with the cross compiler, and the kernel was rebuilt from this configuration. This is a static configuration audit; no hardware boot test has been performed.
+No missing critical option was found for the requested serial-console, initramfs, ext4 and MMC rescue/boot path after the rebuild. The display limitation above remains. The USB serial/ACM/NCM/ECM/RNDIS gadget functions are now enabled as built-ins (`=y`) and available through configfs; USB mass storage remains disabled. Every option listed here was confirmed still enabled after `olddefconfig` with the cross compiler, and the kernel was rebuilt from this configuration. This is a static configuration audit; no hardware boot test has been performed.

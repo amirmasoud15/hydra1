@@ -11,7 +11,7 @@ KERNEL (/boot): /dev/block/mmcblk0p5
 maximum size: 8,388,608 bytes (8 MiB)
 ```
 
-Never write p1/p4 (cal/RF_CAL), p6 (RECOVERY), p7 (modem), p9/p10 (SBL1/SBL2), p11 (PARAM), p17 (efs), p18 (cache/CSC), p20 (HIDDEN), or p21 (userdata). p19 (system) is not a boot target. The installer uses p19 as the **only** rootfs destination, guarded: p19 must be unmounted and empty, a previously validated marked installation, or a validated previous Debian root from this installer (cleanly reinstalled). microSD rootfs targets are not supported. A normal nonempty Android system partition is refused.
+Never write p1/p4 (cal/RF_CAL), p6 (RECOVERY), p7 (modem), p9/p10 (SBL1/SBL2), p11 (PARAM), p17 (efs), p18 (cache/CSC), p20 (HIDDEN), or p21 (userdata). p19 (system) is not a boot target. The installer uses p19 as the **only** rootfs destination, guarded: p19 must be unmounted; an empty p19 installs fresh, an already-current marked root is reused as-is, and any other non-empty ext4 p19 (previous Debian root or stock Android system contents) is cleanly replaced. microSD rootfs targets are not supported. A normal nonempty Android system partition is refused.
 
 No stock boot backup is included in the repository. A verified full backup is mandatory before proceeding. The installer uses `/sdcard/stock_boot_backup_before_debian.img` and `/sdcard/stock_boot_backup_before_debian.img.sha256`; it never overwrites an invalid existing backup.
 
@@ -44,7 +44,7 @@ Do not add legacy Samsung 3.0.x arguments such as `vc-cma-mem`, `mem=832M@...`, 
 
 ## 2. Prepare the internal p19 root target
 
-The installer installs the rootfs **only** on internal p19 (`/dev/block/mmcblk0p19`); microSD is never used. For a fresh installation p19 must be an **empty ext4** filesystem (apart from `lost+found`). To reuse an existing installation, p19 must already contain a marked clean Debian root. A nonempty unmarked p19 is refused and is never overwritten, except a validated previous Debian root (our init, `/etc/debian_version`, and an older marker hash), which is reinstalled fresh with its contents replaced.
+The installer installs the rootfs **only** on internal p19 (`/dev/block/mmcblk0p19`); microSD is never used. For a fresh installation p19 must be an **empty ext4** filesystem (apart from `lost+found`). To reuse an existing installation, p19 must already contain a marked clean Debian root. A non-empty p19 is cleanly replaced during installation: every top-level entry, including `lost+found`, is cleared before the staged rootfs is copied. This destroys previous p19 contents, including a stock Android system on p19, so confirm p19 holds nothing you need first.
 
 **Warning:** making p19 empty destroys whatever is on the Android `system` partition. Confirm `/dev/block/mmcblk0p19` is the intended target, unmount it, and only then wipe/format it. Never format any other internal partition. From the phone's TWRP terminal, for example:
 
@@ -61,7 +61,7 @@ The installer requires at least 512 MiB free on the target and 192 MiB free in r
 2. Boot TWRP on the verified GT-I9082. The shell `update-binary` checks `ro.product.device`, `ro.product.model`, and `ro.hardware`. It accepts exact case-insensitive identifiers `i9082`, `gt-i9082`, `baffin`, `capri`, or `capri_ss_baffin`; any present mismatch, including GT-I9082L, aborts. Missing properties produce warnings, and no recognizable identity aborts.
 3. Choose **Install** and select the installer ZIP. Its minimal dummy `updater-script` is intentional; the shell backend uses `ui_print` on the recovery output descriptor.
 4. Before any partition write, the script lists the ZIP (BusyBox 1.21 `unzip` has no `-t` test mode) and verifies the embedded boot-image and rootfs SHA-256 hashes by streaming both payloads. It then ensures the stock KERNEL backup exists and is valid.
-5. The boot script boots p19 (the internal Debian root) first — inspection-mounted read-only, validated by Debian identity + executable init, then mounted read-write — microSD is never used. No clean-extraction marker is required to boot p19. Initial target inspection uses `ro,noload` to avoid ext4 journal replay. A mounted target, or a nonempty target that is neither empty nor a validated previous Debian root, aborts.
+5. The boot script boots p19 (the internal Debian root) first — inspection-mounted read-only, validated by Debian identity + executable init, then mounted read-write — microSD is never used. No clean-extraction marker is required to boot p19. Initial target inspection uses `ro,noload` to avoid ext4 journal replay. A mounted target aborts; a non-empty p19 is cleared and reinstalled.
 6. The rootfs is extracted into temporary staging, checked for an executable init and unsafe paths, copied to the empty target, marked, synced, and unmounted. Only after that succeeds does it write the boot image to `/dev/block/mmcblk0p5` and run `sync`.
 7. Reboot only after the installer reports completion. Keep the stock backup and its sidecar safe, and make additional copies off the phone.
 

@@ -53,7 +53,7 @@ The installer writes a rootfs provenance file, `/etc/i9082-debian-rootfs.sha256`
 766c1160bf3cf2d24ecfd06f52dca6030db6bf6ad7969c2bf4579fda5404c51a
 ```
 
-An existing root is reused only when that marker and an executable init are present. A nonempty target without the marker is refused; the installer does not overwrite an Android system or an arbitrary partial root. New installations require an empty ext4 target (apart from `lost+found`), at least 512 MiB free on the target, and at least 192 MiB free in recovery `/tmp` for staging.
+An existing root is reused only when that marker and an executable init are present. A nonempty target without the marker is refused, except a validated previous Debian root from this installer (our executable init, `/etc/debian_version`, and an older marker SHA-256), which is cleanly reinstalled with its contents replaced; the installer never overwrites an Android system or an arbitrary partial root. New installations require an empty ext4 target (apart from `lost+found`), at least 512 MiB free on the target, and at least 192 MiB free in recovery `/tmp` for staging.
 
 The boot initramfs boots p19 first: it inspection-mounts `/dev/mmcblk0p19` read-only (`ro,noload`) and remounts read-write only when `/etc/debian_version` and an executable init validate (p19 is the device's trusted internal Debian root; no clean-extraction marker is required to boot it). If p19 is absent or invalid, the initramfs drops to a rescue shell; microSD is never used for the root filesystem. The installer's `ui_print` warnings and empty-or-marked **write** checks below are unchanged. p19 is **never** a boot-image target. The boot writer accepts only `/dev/block/mmcblk0p5`.
 
@@ -85,7 +85,7 @@ The protected internal partitions are p1/p4 (cal/RF_CAL), p6 (RECOVERY), p7 (mod
 - `zImage-dtb` was checked byte-for-byte as zImage followed by DTB.
 - The boot image passed an independent header/payload check: `ANDROID!` magic, header v0, exact SBL addresses/offsets, clean cmdline, exact kernel/ramdisk payloads, and size below 8 MiB. `unpackbootimg` payload comparisons also passed.
 - Both TWRP ZIPs passed `unzip -t`; their extracted shell backends and dummy `updater-script` passed `sh -n`. ZIP payload hashes match the standalone boot image and rootfs archive.
-- Isolated mock recovery tests passed for valid installation and restore, marked-root reuse, empty p19 installation, nonempty/mounted p19 refusal, GT-I9082L identity rejection, and embedded-hash mismatch refusal. These are not hardware tests.
+- Isolated mock recovery tests passed for valid installation and restore, marked-root reuse, empty p19 installation, nonempty foreign/mounted p19 refusal, GT-I9082L identity rejection, and embedded-hash mismatch refusal; the previous-Debian reinstall predicates and target-clearing loop were additionally logic-tested in isolation. These are not hardware tests.
 - Mock initramfs control-flow tests (fake root, mocked mounts, forced `switch_root` failure) passed for absent devices with bounded framebuffer/root waits, p19 read-write boot, p19 mount failure staying in rescue, and missing-framebuffer handling. TWRP free-space helper tests for old BusyBox `df`/`stat` variants also passed. These are static/mock validations, not ARM runtime or hardware tests.
 
 ## boot-anim-v4 provenance and animated boot
@@ -99,6 +99,6 @@ No hardware boot test or on-device TWRP validation is included. Before replacing
 1. Confirm the physical device is GT-I9082, not GT-I9082L, and verify the actual recovery/root-shell device layout.
 2. Keep a verified full stock KERNEL backup and safe copies off the device. The installer creates `/sdcard/stock_boot_backup_before_debian.img` and a `.sha256` sidecar only when no valid backup exists; it refuses to overwrite an invalid existing backup.
 3. Prepare internal p19 as an empty ext4 filesystem (this overwrites the Android system partition p19), or reuse an existing marked Debian installation on p19. microSD is not used.
-4. Install the rootfs only on internal p19: an unmounted empty target or a previously marked clean installation. Do not attempt to overwrite a normal Android system partition.
+4. Install the rootfs only on internal p19: an unmounted empty target, a previously marked clean installation, or a validated previous Debian root (reinstalled fresh). Do not attempt to overwrite a normal Android system partition.
 5. Flash only `/dev/block/mmcblk0p5` through the supplied installer or the documented manual procedure. Never flash recovery, efs, modem, SBL, PARAM, cache/CSC, HIDDEN, or userdata.
 6. Perform a boot test on the GT-I9082 and use the documented rollback if it fails. Do not infer a boot partition from the GT-I9082L or flash these files blindly.

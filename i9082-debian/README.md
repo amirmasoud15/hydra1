@@ -50,7 +50,7 @@ The rootfs ships the `i9082-desktop.zip` addon pre-installed (SHA-256 `3f8d1bf17
 The installer writes a rootfs provenance file, `/etc/i9082-debian-rootfs.sha256`, after a successful staged extraction and init check. Its value is the rootfs archive SHA-256:
 
 ```text
-f730b693fcec89b10bdcf921289b6ee52e61c7b84577143d28aece8deadaaa2c
+766c1160bf3cf2d24ecfd06f52dca6030db6bf6ad7969c2bf4579fda5404c51a
 ```
 
 An existing root is reused only when that marker and an executable init are present. A nonempty target without the marker is refused; the installer does not overwrite an Android system or an arbitrary partial root. New installations require an empty ext4 target (apart from `lost+found`), at least 512 MiB free on the target, and at least 192 MiB free in recovery `/tmp` for staging.
@@ -90,7 +90,7 @@ The protected internal partitions are p1/p4 (cal/RF_CAL), p6 (RECOVERY), p7 (mod
 
 ## boot-anim-v4 provenance and animated boot
 
-`boot-anim-v4.img` (SHA-256 `25b30074d9bffe06707edc9d5920688830ab9c4ef9bee4270b4395908cd45f39`) is the user-supplied boot image this set is now built from: its kernel payload is byte-identical to the tracked `zImage-dtb` (SHA-256 `163db446070b2a27c22ce22ffd53e88f9d0670e04831ee16b308c3b900515db7`), so the kernel itself is unchanged. The shipped `boot-i9082-debian-6.12.121.img` reuses that exact kernel payload and cmdline (note `quiet loglevel=0` hides kernel messages on the console; the ring buffer/`dmesg` and `/dev/kmsg` still work). The initramfs keeps the 19-frame `anim/f00.raw`..`f18.raw` sequence from `boot-anim-v4.img` and plays it on `/dev/fb0` before the static Debian splash; `usb-serial.sh` and `osk.py` ship in the initramfs and are refreshed into `/root` at boot. The rootfs `/init` also brings up a USB CDC-ACM serial gadget shell in the background when the gadget core binds, and starts the on-screen keyboard + tty1 login shell when python3/bash are installed. Bluetooth still needs the Debian `bluez` userspace (`btattach`/`bluetoothctl`) for full protocol use; the kernel drivers and the BCM4334 patch firmware are in place.
+`boot-anim-v4.img` (SHA-256 `25b30074d9bffe06707edc9d5920688830ab9c4ef9bee4270b4395908cd45f39`) is the user-supplied boot image this set is now built from: its kernel payload is byte-identical to the tracked `zImage-dtb` (SHA-256 `163db446070b2a27c22ce22ffd53e88f9d0670e04831ee16b308c3b900515db7`), so the kernel itself is unchanged. The shipped `boot-i9082-debian-6.12.121.img` reuses that exact kernel payload and cmdline (note `quiet loglevel=0` hides kernel messages on the console; the ring buffer/`dmesg` and `/dev/kmsg` still work). The initramfs keeps the 19-frame `anim/f00.raw`..`f18.raw` sequence from `boot-anim-v4.img` and plays it on `/dev/fb0` before the static Debian splash; `usb-serial.sh` and `osk.py` ship in the initramfs and are refreshed into `/root` at boot. The rootfs `/init` also brings up a USB CDC-ACM serial gadget shell in the background when the gadget core binds, and starts the on-screen keyboard + tty1 login shell. The keyboard is the default `/usr/local/sbin/i9082-osk` (pure Perl, `perl-base` from the minimal base — works on a fresh install with no package installation; the legacy `/root/i9082-osk.py` is only a fallback when `python3` is present). Bluetooth still needs the Debian `bluez` userspace (`btattach`/`bluetoothctl`) for full protocol use; the kernel drivers and the BCM4334 patch firmware are in place.
 
 ## Required before installation
 

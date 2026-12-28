@@ -41,12 +41,16 @@ The staged rootfs adds:
 
 This is a **minimal rescue rootfs**, not a full systemd/desktop installation. The base has 88 packages and does not include systemd, ifupdown, NetworkManager, or a full network configuration. Those can be added after a working boot or by using a fuller Debian rootfs.
 
+## Integrated desktop addon (i9082-desktop.zip)
+
+The rootfs ships the `i9082-desktop.zip` addon pre-installed (SHA-256 `3f8d1bf17de35c724c7bad29514a992fa9d7529b7a6a290df172a2cb2c815753`): static ARM `busybox`/`wpa_supplicant`/`wpa_cli` and the `wifi`, `deb`, `i9082-info`, `i9082-setup`, `i9082-config`, `i9082-services`, `i9082-boost` scripts in `/usr/local/sbin` (with `/usr/bin` symlinks for `i9082-info`, `i9082-setup`, `i9082-config`, `deb`, `wifi`), the first-login wizard/status hook appended to `/etc/bash.bashrc`, and that addon's `brcmfmac4334-sdio.bin`/`.txt` firmware in `/usr/lib/firmware/brcm` (the Bluetooth `.hcd` patch is unchanged). LXDE/SSH are not bundled; `i9082-setup` installs them with `apt` after first login (internet required). One TWRP flash of the installer ZIP therefore produces a ready-to-configure Debian system on p19.
+
 ## Clean-extraction and target rules
 
 The installer writes a rootfs provenance file, `/etc/i9082-debian-rootfs.sha256`, after a successful staged extraction and init check. Its value is the rootfs archive SHA-256:
 
 ```text
-5f66959e92da248b51f2878961e0b4e22f5ad584b878cb195c35dac1d363dde6
+057e0d64669b7cf6f2761cf460871c6e91b0447bfe8d76bdbf03f8ca12fa132b
 ```
 
 An existing root is reused only when that marker and an executable init are present. A nonempty target without the marker is refused; the installer does not overwrite an Android system or an arbitrary partial root. New installations require an empty ext4 target (apart from `lost+found`), at least 512 MiB free on the target, and at least 192 MiB free in recovery `/tmp` for staging.

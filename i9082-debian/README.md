@@ -51,7 +51,7 @@ The rootfs ships the `i9082-desktop.zip` addon pre-installed (SHA-256 `3f8d1bf17
 The installer writes a rootfs provenance file, `/etc/i9082-debian-rootfs.sha256`, after a successful staged extraction and init check. Its value is the rootfs archive SHA-256:
 
 ```text
-cd05e2a599e6bb9cb9264cbbe2bb57f69d8b8d266be9e0ce8753da1f9ad1714a
+4c4b05ea2201a2f377697e6eefa2596db08ba7f6f1323f307e2f910471f6d294
 ```
 
 An existing root is reused only when that marker (SHA-256 equal to this archive) and an executable init are present, and it is then reused as-is. An empty ext4 p19 (apart from `lost+found`) installs fresh. Any other non-empty p19 is automatically formatted by the installer: after a successful read-only listing, every top-level entry (including `lost+found` and dotfiles) is cleared, and emptiness and free space are rechecked before the staged rootfs is copied. Emptiness and the pre-format listing use `ls -a` (the BusyBox 1.21 `ls` in TWRP 2.8.6 has no `-A` option); a failing `ls` aborts before anything is deleted. New installations require at least 512 MiB free on the target after formatting and at least 192 MiB free in recovery `/tmp` for staging.

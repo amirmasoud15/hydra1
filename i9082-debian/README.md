@@ -44,14 +44,14 @@ This is a **minimal rescue rootfs**, not a full systemd/desktop installation. Th
 
 ## Integrated desktop addon (i9082-desktop.zip)
 
-The rootfs ships the `i9082-desktop.zip` addon pre-installed (SHA-256 `3f8d1bf17de35c724c7bad29514a992fa9d7529b7a6a290df172a2cb2c815753`): static ARM `busybox`/`wpa_supplicant`/`wpa_cli` and the `wifi`, `deb`, `i9082-info`, `i9082-setup`, `i9082-config`, `i9082-services`, `i9082-boost` scripts in `/usr/local/sbin` (with `/usr/bin` symlinks for `i9082-info`, `i9082-setup`, `i9082-config`, `deb`, `wifi`), the first-login wizard/status hook appended to `/etc/bash.bashrc`, and that addon's `brcmfmac4334-sdio.bin`/`.txt` firmware in `/usr/lib/firmware/brcm` (the Bluetooth `.hcd` patch is unchanged). LXDE/SSH are not bundled and are never installed automatically; the Armbian-style first-login wizard only collects root password, user, timezone and hostname (plus optional Wi-Fi) and then leaves a shell, and the login status screen is Sambian-branded. `i9082-setup` remains available manually. One TWRP flash of the installer ZIP therefore produces a ready-to-configure Debian system on p19.
+The rootfs ships the `i9082-desktop.zip` addon pre-installed (SHA-256 `3f8d1bf17de35c724c7bad29514a992fa9d7529b7a6a290df172a2cb2c815753`): static ARM `busybox`/`wpa_supplicant`/`wpa_cli` and the `wifi`, `deb`, `i9082-info`, `i9082-setup`, `i9082-config`, `i9082-services`, `i9082-boost` scripts in `/usr/local/sbin` (with `/usr/bin` symlinks for `i9082-info`, `i9082-setup`, `i9082-config`, `deb`, `wifi`), the first-login wizard/status hook appended to `/etc/bash.bashrc`, and that addon's `brcmfmac4334-sdio.bin`/`.txt` firmware in `/usr/lib/firmware/brcm` (the Bluetooth `.hcd` patch is unchanged). LXDE/SSH are not bundled and are never installed automatically; the Sambian setup wizard (manual only: run `deb` at the shell; it no longer auto-starts at login) only collects root password, user, timezone and hostname (plus optional Wi-Fi) and then leaves a shell, and the login status screen is Sambian-branded. `i9082-setup` remains available manually. One TWRP flash of the installer ZIP therefore produces a ready-to-configure Debian system on p19.
 
 ## Clean-extraction and target rules
 
 The installer writes a rootfs provenance file, `/etc/i9082-debian-rootfs.sha256`, after a successful staged extraction and init check. Its value is the rootfs archive SHA-256:
 
 ```text
-919788b59b614efc7da12ef2ae6795a6ed5245748f1ce44880eed72b10bc71ca
+cdd4d01a0a7411aceaa3e1b1ed1045b626859c337c364362a74e24d3d47871ff
 ```
 
 An existing root is reused only when that marker (SHA-256 equal to this archive) and an executable init are present, and it is then reused as-is. An empty ext4 p19 (apart from `lost+found`) installs fresh. Any other non-empty p19 is automatically formatted by the installer: after a successful read-only listing, every top-level entry (including `lost+found` and dotfiles) is cleared, and emptiness and free space are rechecked before the staged rootfs is copied. Emptiness and the pre-format listing use `ls -a` (the BusyBox 1.21 `ls` in TWRP 2.8.6 has no `-A` option); a failing `ls` aborts before anything is deleted. New installations require at least 512 MiB free on the target after formatting and at least 192 MiB free in recovery `/tmp` for staging.

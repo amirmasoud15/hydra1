@@ -12,7 +12,7 @@ The supplied identifier/layout is `410a989a94421100`; it has not been independen
 - `zImage-dtb` — the zImage above followed by the complete GT-I9082 DTB. This combined file is for downstream packaging/testing only and is **not** a separately validated flashable image.
 - `bcm28155-samsung-i9082.dtb` — rebuilt GT-I9082 device tree blob with the clean command line in `/chosen/bootargs`.
 - `initramfs-i9082.cpio.gz` — minimal static ARM BusyBox rescue initramfs with a 480×800 black PPM canvas and centered Debian swirl. Its `/dev/fb0` renderer handles 16/24/32-bpp pixels, framebuffer stride, offsets, and bounds checks. It logs boot status to kmsg. Built on the `boot-anim-v4.img` template, it boots the internal p19 Debian root (mount read-write, then a light Debian-identity + executable-init check before `switch_root` to the rootfs PID 1 script); microSD is never used; no clean-extraction marker is required for booting p19.
-- `boot-i9082-debian-6.12.121.img` — Android boot image v0 containing `zImage-dtb` and the initramfs, packed with the exact SBL offsets and clean cmdline. Size: **7,430,144 bytes**, below the **8,388,608-byte** KERNEL limit.
+- `boot-i9082-debian-6.12.121.img` — Android boot image v0 containing `zImage-dtb` and the initramfs, packed with the exact SBL offsets and clean cmdline. Size: **7,421,952 bytes** (`boot-anim-v4.img` verbatim), below the **8,388,608-byte** KERNEL limit.
 - `GT-I9082-Debian-12.15-Kernel-6.12.121-TWRP.zip` — TWRP shell installer containing the boot image and rootfs archive. It checks device identity and both embedded SHA-256 hashes before writing, preserves/creates the stock KERNEL backup, stages and validates rootfs extraction, and writes only `/dev/block/mmcblk0p5` as the boot target.
 - `GT-I9082-Restore-Stock-Boot-TWRP.zip` — TWRP shell rollback containing only the recovery backend. It verifies `/sdcard/stock_boot_backup_before_debian.img` and its `.sha256` sidecar before restoring that backup to p5, then verifies the restored partition hash.
 - `GT-I9082-Debian-Boot-Only-TWRP.zip` — boot-only TWRP installer containing only `boot-i9082-debian-6.12.121.img`; it flashes only `/dev/block/mmcblk0p5` (with the stock-backup guard) and verifies the written partition by SHA-256 readback; it does not touch p19/rootfs.
@@ -51,7 +51,7 @@ The rootfs ships the `i9082-desktop.zip` addon pre-installed (SHA-256 `3f8d1bf17
 The installer writes a rootfs provenance file, `/etc/i9082-debian-rootfs.sha256`, after a successful staged extraction and init check. Its value is the rootfs archive SHA-256:
 
 ```text
-742367c8990f886022c22feb316841e934f39574d2da4dd101dead871c1d65ae
+dfcf80ed79acc606ee810d764067ea66739b1c65273646651c3a1cbbef240c22
 ```
 
 An existing root is reused only when that marker (SHA-256 equal to this archive) and an executable init are present, and it is then reused as-is. An empty ext4 p19 (apart from `lost+found`) installs fresh. Any other non-empty p19 is automatically formatted by the installer: after a successful read-only listing, every top-level entry (including `lost+found` and dotfiles) is cleared, and emptiness and free space are rechecked before the staged rootfs is copied. Emptiness and the pre-format listing use `ls -a` (the BusyBox 1.21 `ls` in TWRP 2.8.6 has no `-A` option); a failing `ls` aborts before anything is deleted. New installations require at least 512 MiB free on the target after formatting and at least 192 MiB free in recovery `/tmp` for staging.

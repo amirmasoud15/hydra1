@@ -29,7 +29,7 @@ data = p.read_bytes()
 assert data[:8] == b'ANDROID!', 'not an Android boot image'
 assert len(data) == 5_738_496, 'unexpected boot image size'
 assert len(data) <= 8_388_608, 'boot image exceeds KERNEL partition'
-assert data[64:64+512].split(b'\0', 1)[0] == b'console=ttyS0,115200n8 earlycon rootwait'
+assert data[64:64+512].split(b'\0', 1)[0] == b'console=ttyS0,115200n8 earlycon rootwait quiet loglevel=0 vt.global_cursor_default=0 logo.nologo'
 print('ANDROID! header, size, and cmdline: OK', len(data), 'bytes')
 PY
 ```
@@ -37,7 +37,7 @@ PY
 The image is Android boot image v0, page size `4096`, with cmdline exactly:
 
 ```text
-console=ttyS0,115200n8 earlycon rootwait
+console=ttyS0,115200n8 earlycon rootwait quiet loglevel=0 vt.global_cursor_default=0 logo.nologo
 ```
 
 Do not add legacy Samsung 3.0.x arguments such as `vc-cma-mem`, `mem=832M@...`, `androidboot.*`, or `buildvariant`.
@@ -58,7 +58,7 @@ If the phone names the removable disk `mmcblk1`, its corresponding partition is 
 An advanced manual extraction is possible only after verifying the rootfs archive hash. For TWRP reuse, also create the provenance marker after extraction:
 
 ```sh
-printf '%s\n' '625da112dcc959b7f8b641dbd24a5ac5af19f63e5ad4bf7883208b8c311ae9aa' \
+printf '%s\n' '5f66959e92da248b51f2878961e0b4e22f5ad584b878cb195c35dac1d363dde6' \
   > /mnt/i9082-root/etc/i9082-debian-rootfs.sha256
 ```
 

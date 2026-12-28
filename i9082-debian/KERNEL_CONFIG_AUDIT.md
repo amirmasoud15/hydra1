@@ -47,7 +47,7 @@ The final configuration has:
 The GT-I9082 DTB `/chosen/bootargs` is now exactly:
 
 ```text
-console=ttyS0,115200n8 earlycon rootwait
+console=ttyS0,115200n8 earlycon rootwait quiet loglevel=0 vt.global_cursor_default=0 logo.nologo
 ```
 
 Thus the bootloader arguments take precedence when supplied, and the same clean string is available from the DTB as a fallback. No `vc-cma-mem`, `mem=832M@...`, `androidboot.*`, or `buildvariant` argument is used.

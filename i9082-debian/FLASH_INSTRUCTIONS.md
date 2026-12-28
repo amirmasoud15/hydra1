@@ -27,7 +27,7 @@ from pathlib import Path
 p = Path('boot-i9082-debian-6.12.121.img')
 data = p.read_bytes()
 assert data[:8] == b'ANDROID!', 'not an Android boot image'
-assert len(data) == 5_738_496, 'unexpected boot image size'
+assert len(data) == 7_430_144, 'unexpected boot image size'
 assert len(data) <= 8_388_608, 'boot image exceeds KERNEL partition'
 assert data[64:64+512].split(b'\0', 1)[0] == b'console=ttyS0,115200n8 earlycon rootwait quiet loglevel=0 vt.global_cursor_default=0 logo.nologo'
 print('ANDROID! header, size, and cmdline: OK', len(data), 'bytes')

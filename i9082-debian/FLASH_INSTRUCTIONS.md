@@ -11,7 +11,7 @@ KERNEL (/boot): /dev/block/mmcblk0p5
 maximum size: 8,388,608 bytes (8 MiB)
 ```
 
-Never write p1/p4 (cal/RF_CAL), p6 (RECOVERY), p7 (modem), p9/p10 (SBL1/SBL2), p11 (PARAM), p17 (efs), p18 (cache/CSC), p20 (HIDDEN), or p21 (userdata). p19 (system) is not a boot target. The installer uses p19 as the **only** rootfs destination, guarded: p19 must be unmounted; an empty p19 installs fresh, an already-current marked root is reused as-is, and any other non-empty p19 is automatically formatted (all top-level entries, including `lost+found`, are cleared) before the new rootfs is installed. microSD rootfs targets are not supported.
+Never write p1/p4 (cal/RF_CAL), p6 (RECOVERY), p7 (modem), p9/p10 (SBL1/SBL2), p11 (PARAM), p17 (efs), p18 (cache/CSC), p20 (HIDDEN), or p21 (userdata). p19 (system) is not a boot target. The installer uses p19 as the **only** rootfs destination, guarded: p19 must be unmounted; an empty p19 installs fresh, an already-current marked root is reused as-is, and any other non-empty p19 is **never erased automatically**: the installer aborts and preserves the data unless the explicit-confirmation sentinel file `/sdcard/i9082-wipe-p19` exists (it is removed after use), or p19 was wiped empty in TWRP beforehand (an empty p19 installs fresh). microSD rootfs targets are not supported.
 
 No stock boot backup is included in the repository. A verified full backup is mandatory before proceeding. The installer uses `/sdcard/stock_boot_backup_before_debian.img` and `/sdcard/stock_boot_backup_before_debian.img.sha256`; it never overwrites an invalid existing backup.
 
@@ -157,3 +157,19 @@ Do not flash recovery, efs, modem, SBL, PARAM, cache/CSC, system, HIDDEN, or use
 | header version | `0` |
 
 Resulting load addresses are kernel `0xa2008000`, ramdisk `0xa3000000`, second stage `0xa2f00000`, and tags `0xa2000100`. The DTB is appended to the kernel; no separate DTB section is supplied to `mkbootimg`.
+
+## Firmware-only update without reinstalling
+
+If a Debian rootfs is already installed on p19, do **not** reflash the full ZIP just for firmware changes: the installer will refuse to erase your data (see above) and abort. Instead, on the booted system (manual or systemd shell), copy the firmware files out of the ZIP and reboot:
+
+```sh
+mkdir -p /tmp/u
+unzip -p /sdcard/GT-I9082-Debian-12.15-Kernel-6.12.121-TWRP.zip debian-12.15-arm32v7-i9082-rootfs.tar.gz | tar -xzf - -C /tmp/u ./usr/lib/firmware
+cp /tmp/u/usr/lib/firmware/brcm/brcmfmac4334-sdio.bin /tmp/u/usr/lib/firmware/brcm/brcmfmac4334-sdio.txt /usr/lib/firmware/brcm/
+cp /tmp/u/usr/lib/firmware/regulatory.db /tmp/u/usr/lib/firmware/regulatory.db.p7s /usr/lib/firmware/
+ln -sf brcmfmac4334-sdio.bin /usr/lib/firmware/brcm/brcmfmac4334-sdio.samsung,baffin.bin
+ln -sf brcmfmac4334-sdio.txt /usr/lib/firmware/brcm/brcmfmac4334-sdio.samsung,baffin.txt
+sync
+```
+
+Then reboot (`i9082-poweroff reboot` in manual mode, `systemctl reboot` under systemd). Saved Wi-Fi configuration and all other data are preserved. For a completely fresh install instead, wipe p19 in TWRP (or create `/sdcard/i9082-wipe-p19`) and flash the ZIP.

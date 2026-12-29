@@ -1,4 +1,16 @@
 #!/bin/sh
+# CRLF bootstrap: a copy downloaded/checked out on Windows may have CRLF
+# line endings, which breaks plain shell scripts (blank "\r" lines are
+# "not found", "exit 1\r" is an illegal number, DEV paths gain a \r).
+# Strip CRs into a temp copy and re-exec it (guarded by I9082_CLEAN).
+# The trailing "#" on each bootstrap line puts any CR inside a comment.
+if [ -z "${I9082_CLEAN:-}" ]; then #
+    _clean="/tmp/.i9082-banner.$$.sh" #
+    if tr -d '\r' < "$0" > "$_clean" 2>/dev/null; then #
+        I9082_CLEAN=1; export I9082_CLEAN #
+        exec sh "$_clean" "$@" #
+    fi #
+fi #
 # GT-I9082 Debian: remove the default login banner, keep Sambian intact.
 #
 # Run this in TWRP (adb shell), nothing is reflashed and p19 data is kept:

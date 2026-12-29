@@ -26,14 +26,17 @@ fi #
 # check, hash checks, boot backup, wipe sentinel for non-empty p19).
 #
 # Run it as root, inside the booted Debian system:
-#   sh i9082-make-twrp-installer.sh
-#   -> creates /root/i9082-current-twrp-installer.zip
+#   sudo sh i9082-make-twrp-installer.sh
+#   -> creates i9082-current-twrp-installer.zip in the invoking
+#      user's home (e.g. /home/sam via sudo; else $HOME, else /root).
+#      There is normally no /sdcard in Debian - do not look there.
 # Optional arguments:
 #   sh i9082-make-twrp-installer.sh [rootfs_dir] [output_zip]
+#   I9082_OUT=/path/to/out.zip sh i9082-make-twrp-installer.sh
 # It can also run in TWRP (adb shell): there it auto-mounts p19
 # read-only and writes /sdcard/i9082-current-twrp-installer.zip
-# (or /tmp/... if /sdcard is unavailable). ZIP creation uses
-# python3 if present, else the zip command.
+# if internal storage is mounted, else /tmp/.... ZIP creation
+# uses python3 if present, else the zip command.
 # BOOT_SRC env overrides the boot source (default
 # /dev/block/mmcblk0p5); used for tests with a regular file.
 
@@ -104,11 +107,27 @@ fi
 note "rootfs snapshot source: $ROOT"
 
 # --- output path ------------------------------------------------------------
-if [ -n "${2:-}" ]; then
+# Debian has no /sdcard: default to the invoking user's home
+# (/home/sam when run via sudo), then $HOME, then /root. In TWRP,
+# /sdcard is the emulated internal storage: use it only if mounted.
+if [ -n "${I9082_OUT:-}" ]; then
+    OUT=$I9082_OUT
+elif [ -n "${2:-}" ]; then
     OUT=$2
 elif [ "$ROOT" = "/" ]; then
-    OUT=/root/$OUT_DEFAULT_NAME
-elif [ -d /sdcard ] && [ -w /sdcard ]; then
+    INVOKER_HOME=""
+    if [ -n "${SUDO_USER:-}" ]; then
+        INVOKER_HOME=$(awk -F: -v u="$SUDO_USER" '$1 == u { print $6; exit }' /etc/passwd 2>/dev/null)
+    fi
+    if [ -z "$INVOKER_HOME" ] && [ -n "${HOME:-}" ] && [ -d "$HOME" ]; then
+        INVOKER_HOME=$HOME
+    fi
+    if [ -n "$INVOKER_HOME" ] && [ -d "$INVOKER_HOME" ]; then
+        OUT=$INVOKER_HOME/$OUT_DEFAULT_NAME
+    else
+        OUT=/root/$OUT_DEFAULT_NAME
+    fi
+elif [ -d /sdcard ] && [ -w /sdcard ] && awk '$2 == "/sdcard" { found=1 } END { exit !found }' /proc/mounts 2>/dev/null; then
     OUT=/sdcard/$OUT_DEFAULT_NAME
 else
     OUT=/tmp/$OUT_DEFAULT_NAME
@@ -127,13 +146,17 @@ note "output ZIP: $OUT"
 # --- tar the current rootfs ---------------------------------------------------
 # Runtime-only content is excluded (contents, not the directories
 # themselves, so restored systems keep the standard mountpoints).
-EXCLUDES="--exclude=./proc/* --exclude=./sys/* --exclude=./dev/* --exclude=./run/* --exclude=./tmp/* --exclude=./mnt/* --exclude=./media/* --exclude=./lost+found --exclude=./lost+found/* --exclude=./var/log/journal --exclude=./var/log/journal/* --exclude=./swapfile --exclude=./swapfile.*"
+EXCLUDES="--exclude=./proc/* --exclude=./sys/* --exclude=./dev/* --exclude=./run/* --exclude=./tmp/* --exclude=./mnt/* --exclude=./media/* --exclude=./lost+found --exclude=./lost+found/* --exclude=./var/log/journal --exclude=./var/log/journal/* --exclude=./swapfile --exclude=./swapfile.* --exclude=./home/*/$OUT_DEFAULT_NAME --exclude=./root/$OUT_DEFAULT_NAME"
 # If the output ZIP / work dir live inside the rootfs being tarred,
 # exclude them explicitly so the tar cannot contain itself.
+ROOT_PREFIX=$ROOT
+if [ "$ROOT_PREFIX" = "/" ]; then
+    ROOT_PREFIX=
+fi
 case "$OUT" in
-    "$ROOT"/*)
-        REL_OUT=${OUT#$ROOT}
-        REL_WORK=${WORK#$ROOT}
+    "$ROOT_PREFIX"/*)
+        REL_OUT=${OUT#$ROOT_PREFIX}
+        REL_WORK=${WORK#$ROOT_PREFIX}
         EXCLUDES="$EXCLUDES --exclude=.$REL_OUT --exclude=.$REL_WORK --exclude=.$REL_WORK/*"
         ;;
 esac
@@ -197,8 +220,12 @@ BOOT_NAME="boot-i9082-debian-6.12.121.img"
 ROOTFS_NAME="debian-12.15-arm32v7-i9082-rootfs.tar.gz"
 KERNEL_DEV=/dev/block/mmcblk0p5
 P19_DEV=/dev/block/mmcblk0p19
-BACKUP=/sdcard/stock_boot_backup_before_debian.img
-WIPE_SENTINEL=/sdcard/i9082-wipe-p19
+BACKUP_DIR=/tmp
+if [ -d /sdcard ] && [ -w /sdcard ]; then
+    BACKUP_DIR=/sdcard
+fi
+BACKUP=$BACKUP_DIR/stock_boot_backup_before_debian.img
+WIPE_SENTINELS="/sdcard/i9082-wipe-p19 /tmp/i9082-wipe-p19"
 TARGET_MNT=/tmp/i9082-target
 STAGE=/tmp/i9082-stage
 TARGET_MOUNTED=0
@@ -270,7 +297,7 @@ ui_print "ZIP boot.img and rootfs.tar.gz SHA-256 checks passed"
 
 # Back up the current boot partition once, like the shipped installer.
 if [ ! -e "$BACKUP" ]; then
-    if [ -d /sdcard ] && [ -w /sdcard ] && [ -b "$KERNEL_DEV" ]; then
+    if [ -w "$BACKUP_DIR" ] && [ -b "$KERNEL_DEV" ]; then
         ui_print "Backing up current KERNEL partition to $BACKUP"
         dd if="$KERNEL_DEV" of="$BACKUP.tmp" bs=4M count=2 >/dev/null 2>&1 || \
             abort "boot backup failed"
@@ -278,7 +305,7 @@ if [ ! -e "$BACKUP" ]; then
         mv "$BACKUP.tmp" "$BACKUP" || abort "boot backup rename failed"
         mv "$BACKUP.sha256.tmp" "$BACKUP.sha256" || abort "boot backup sidecar rename failed"
     else
-        ui_print "WARNING: /sdcard unavailable, skipping boot backup"
+        ui_print "WARNING: backup dir $BACKUP_DIR unavailable, skipping boot backup"
     fi
 fi
 
@@ -307,10 +334,11 @@ else
     ENTRIES=$(ls -a "$TARGET_MNT" 2>/dev/null | grep -v -E '^(\.|\.\.|lost\+found)$' | wc -l | tr -d ' ')
     WIPED=0
     if [ "$ENTRIES" != 0 ] && [ "$ENTRIES" != "" ]; then
-        if [ -e "$WIPE_SENTINEL" ]; then
-            WIPED=1
-        else
-            abort "existing p19 data preserved, nothing erased. To restore this snapshot over it: create /sdcard/i9082-wipe-p19 in TWRP, then flash again"
+        for SENTINEL in $WIPE_SENTINELS; do
+            [ -e "$SENTINEL" ] && WIPED=1
+        done
+        if [ "$WIPED" != 1 ]; then
+            abort "existing p19 data preserved, nothing erased. To restore this snapshot over it: create the wipe sentinel in TWRP (adb shell touch /tmp/i9082-wipe-p19), then flash again"
         fi
     fi
     ui_print "Extracting snapshot rootfs into staging"
@@ -330,7 +358,9 @@ else
             [ -e "$D" ] && rm -rf "$D"
         done
         cd /tmp || abort "cannot leave target mount"
-        rm -f "$WIPE_SENTINEL"
+        for SENTINEL in $WIPE_SENTINELS; do
+            rm -f "$SENTINEL"
+        done
     fi
     ui_print "Copying snapshot rootfs into p19"
     cp -a "$STAGE"/. "$TARGET_MNT"/ || abort "copying rootfs into p19 failed"

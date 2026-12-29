@@ -2,3 +2,4 @@
 # phone cannot run CRLF scripts); prevents Windows checkouts (Git for
 # Windows autocrlf) from converting them.
 *.sh text eol=lf
+

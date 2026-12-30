@@ -1,0 +1,49 @@
+#!/usr/bin/python3
+"""Clear the Samsung INFORM reboot mailbox (INFORM2/INFORM3) in SRAM.
+
+The bootloader reads this mailbox on every reset and does not
+clear it, so a stale INFORM3=recovery left by a `sys recovery`
+reboot keeps winning on later cold charger plugs (the phone
+boots TWRP instead of offline charging). The kernel only
+rewrites the mailbox on restart, so clear both words once per
+Debian boot (see i9082-clear-reboot-mode.service) to restore
+cold-plug LPM behaviour. Restart-time writes by the kernel
+(bcm281xx_restart) are unaffected: they happen at reboot, after
+this boot-time clear.
+
+Usage: i9082-clear-reboot-mode [check]
+  check   read-only: just print INFORM2/INFORM3
+  (none)  clear both words to 0 and print before/after
+"""
+import mmap
+import os
+import struct
+import sys
+
+PAGE = 0x34053000          # sec_debug SRAM page (physical)
+OFF2 = 0xFEC               # INFORM2 within page
+OFF3 = 0xFF0               # INFORM3 within page
+
+
+def read_vals(m):
+    return struct.unpack_from("<II", m, OFF2)
+
+
+def main():
+    check = len(sys.argv) > 1 and sys.argv[1] == "check"
+    fd = os.open("/dev/mem", os.O_RDONLY if check else os.O_RDWR)
+    prot = mmap.PROT_READ if check else mmap.PROT_READ | mmap.PROT_WRITE
+    m = mmap.mmap(fd, 4096, prot=prot, flags=mmap.MAP_SHARED, offset=PAGE)
+    i2, i3 = read_vals(m)
+    print("INFORM2=0x%08x INFORM3=0x%08x" % (i2, i3))
+    if check:
+        return 0
+    struct.pack_into("<II", m, OFF2, 0, 0)
+    m.flush()
+    i2, i3 = read_vals(m)
+    print("cleared: INFORM2=0x%08x INFORM3=0x%08x" % (i2, i3))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

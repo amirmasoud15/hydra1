@@ -1,0 +1,87 @@
+#!/bin/sh
+# Poweroff/reboot helper that works under both PID 1s:
+# - systemd: systemctl (graceful) for reboot/poweroff.
+# - manual init: forced systemctl (direct reboot syscall),
+#   then a direct reboot(2) via perl core syscall, then SysRq
+#   (kernel default sysrq mask is keyboard-only, so enable
+#   all first: bit 0x020 BOOT covers 'o'/'b').
+# - recovery/download: reboot(2) RESTART2 with the mode string
+#   (the bcm281xx sec-reboot handler writes the INFORM3 SRAM
+#   mailbox itself: recovery=4, download=1, then resets via
+#   SECWD2); fallback writes INFORM2/INFORM3 through a
+#   /dev/mem mmap and pokes SECWD2 directly, then SysRq.
+# Usage: i9082-poweroff [reboot|poweroff|recovery|download]
+#        (default: poweroff)
+PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+MODE=${1:-poweroff}
+case "$MODE" in
+    reboot|poweroff|recovery|download) ;;
+    *) echo "usage: $0 [reboot|poweroff|recovery|download]" >&2; exit 2 ;;
+esac
+
+sync 2>/dev/null || true
+
+# reboot(2) via perl core syscall (no _ctypes needed):
+#   syscall(__NR_reboot=88 on ARM, MAGIC1, MAGIC2, cmd, arg)
+# A successful reboot never returns; failure exits non-zero.
+do_syscall() { # $1=cmd-hex $2=arg
+    perl -e '$r=syscall(88,0xfee1dead,672274793,hex($ARGV[0]),$ARGV[1]); exit($r==-1?1:0)' \
+        -- "$1" "$2" 2>/dev/null
+}
+
+# Fallback: write INFORM2/INFORM3 via /dev/mem mmap, then poke
+# SECWD2 watchdog (0x35002f40) for an immediate SoC reset.
+do_inform_poke() { # $1=mode-code
+    python3 - "$1" <<'PYEOF' 2>/dev/null
+import mmap, os, struct, sys, time
+code = int(sys.argv[1])
+fd = os.open("/dev/mem", os.O_RDWR)
+sram = mmap.mmap(fd, 4096, prot=mmap.PROT_READ|mmap.PROT_WRITE,
+                 flags=mmap.MAP_SHARED, offset=0x34053000)
+struct.pack_into("<I", sram, 0xFEC, 0x12345678)
+struct.pack_into("<I", sram, 0xFF0, 0x12345670 | code)
+sram.flush()
+wd = mmap.mmap(fd, 4096, prot=mmap.PROT_READ|mmap.PROT_WRITE,
+               flags=mmap.MAP_SHARED, offset=0x35002000)
+o = 0xF40
+val = struct.unpack_from("<I", wd, o)[0]
+for _ in range(1000):
+    if not (val & 0x10000000):
+        break
+    time.sleep(0.00001)
+    val = struct.unpack_from("<I", wd, o)[0]
+val &= 0xe2000000 | 0x10000000
+val |= 0x08000000 | 0x04000000 | (0x8 << 20) | 0x8
+struct.pack_into("<I", wd, o, val)
+wd.flush()
+PYEOF
+}
+
+case "$MODE" in
+recovery|download)
+    if [ "$MODE" = recovery ]; then CODE=4; else CODE=1; fi
+    do_syscall 0xA1B2C3D4 "$MODE" && sleep 2
+    do_inform_poke "$CODE" && sleep 2
+    echo 511 > /proc/sys/kernel/sysrq 2>/dev/null
+    echo b > /proc/sysrq-trigger 2>/dev/null
+    echo "i9082-poweroff: $MODE reboot failed" >&2
+    exit 1
+    ;;
+esac
+
+if [ -d /run/systemd/system ]; then
+    if [ "$MODE" = reboot ]; then exec systemctl reboot; else exec systemctl poweroff; fi
+fi
+
+echo 511 > /proc/sys/kernel/sysrq 2>/dev/null
+if [ "$MODE" = reboot ]; then
+    timeout 10 systemctl reboot --force --force 2>/dev/null
+    do_syscall 0x01234567 "" && sleep 2
+    echo b > /proc/sysrq-trigger 2>/dev/null
+else
+    timeout 10 systemctl poweroff --force --force 2>/dev/null
+    do_syscall 0x4321FEDC "" && sleep 2
+    echo o > /proc/sysrq-trigger 2>/dev/null
+fi

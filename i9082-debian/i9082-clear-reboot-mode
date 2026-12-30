@@ -39,7 +39,11 @@ def main():
     if check:
         return 0
     struct.pack_into("<II", m, OFF2, 0, 0)
-    m.flush()
+    try:
+        m.flush()
+    except OSError:
+        pass    # msync unsupported on /dev/mem device mappings;
+                # the pack_into writes already reached the SRAM
     i2, i3 = read_vals(m)
     print("cleared: INFORM2=0x%08x INFORM3=0x%08x" % (i2, i3))
     return 0

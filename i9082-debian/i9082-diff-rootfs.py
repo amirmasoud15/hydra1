@@ -316,7 +316,7 @@ def main(argv):
                         % (out_path, len(kept), dropped, custom_total, kept_bytes, saved))
 
     report_path = Path(args.report)
-    report_path.write_text(report_text)
+    report_path.write_text(report_text, encoding="utf-8")
     print("report: %s" % report_path)
     return 0
 

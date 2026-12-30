@@ -171,7 +171,7 @@ def diff_indexes(orig, custom):
     return added, deleted, modified, type_changed, link_changed, mode_changed
 
 
-def build_clean(custom_path, orig_idx, custom_idx, out_path, gzip_out, keep_all):
+def build_clean(custom_path, orig_idx, custom_idx, out_path, gzip_out, keep_all, level=6):
     """Second streaming pass over the custom tarball: copy kept entries."""
     # Hardlink targets that are junk-stripped but still needed by kept links.
     needed_targets = set()
@@ -183,10 +183,14 @@ def build_clean(custom_path, orig_idx, custom_idx, out_path, gzip_out, keep_all)
     kept = set()
     kept_bytes = 0
     dropped = 0
+    built_count = 0
     mode_out = "w:gz" if gzip_out else "w"
     with tarfile.open(str(custom_path), "r|*") as tf, \
-            tarfile.open(str(out_path), mode_out, compresslevel=6) as out:
+            tarfile.open(str(out_path), mode_out, compresslevel=level) as out:
         for m in tf:
+            built_count += 1
+            if built_count % 10000 == 0:
+                print("  building: %d entries..." % built_count)
             p = norm(m.name)
             if p == "":
                 out.addfile(m)
@@ -233,8 +237,11 @@ def main(argv):
     ap.add_argument("--report-only", action="store_true", help="only write the diff report")
     ap.add_argument("--no-gzip", action="store_true", help="write uncompressed .tar output")
     ap.add_argument("--keep-all", action="store_true", help="do not strip junk (exact copy)")
+    ap.add_argument("--level", type=int, default=6, help="gzip level 1-9 for output (1 = fastest/lightest, for on-phone runs)")
     args = ap.parse_args(argv)
 
+    if not 1 <= args.level <= 9:
+        die("--level must be 1..9")
     orig_path = Path(args.orig)
     custom_path = Path(args.custom)
     if not orig_path.is_file():
@@ -296,7 +303,7 @@ def main(argv):
         print("building clean rootfs (%s)..." % ("keep-all" if args.keep_all else "junk-stripped"))
         kept, kept_bytes, dropped = build_clean(
             custom_path, orig_idx, custom_idx, out_path,
-            gzip_out=not args.no_gzip, keep_all=args.keep_all)
+            gzip_out=not args.no_gzip, keep_all=args.keep_all, level=args.level)
         saved = custom_total - kept_bytes
         print("PASS: %s" % out_path)
         print("  entries kept: %d, junk-stripped: %d" % (len(kept), dropped))

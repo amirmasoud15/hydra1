@@ -3,7 +3,7 @@ d74a02ccfe602e0bbc3768652c769f521af02ee11c90ca8055f0f33ac947072d  GT-I9082-Debia
 1feb3ea935e29e2a1095db52ff034a4ad8e29131eecbff7ae3a8109446f851de  GT-I9082-Debian-Boot-Only-TWRP.zip
 3e7fa2b2d7c255db049dd41cdc7fba33438d8be4d846c1f2bb05b425f2350a0c  GT-I9082-Restore-Stock-Boot-TWRP.zip
 9b45c1207386dc50a9fcd2a0e3423463f43ceedbf9ebe1386600767d04e167e1  KERNEL_CONFIG_AUDIT.md
-6d4daf05c51a6e46fedb98db9d64f504df288d44c9c46a5a6b1e2614faf78051  README.md
+a67e6f7e105568e679b5d70b7f9a2a3ea8cb34892347c8bfb33baaa91bb4627e  README.md
 4e8173b14d7837f5b7a4b35581a748acccad6d994e9ca4fda78ba8fd8789efc1  i9082-remove-login-banner-twrp.sh
 5ffb2a1728d36c0c0a2eddda75e6f37ff628d4bf5bd3572755822f8b5413b978  i9082-make-twrp-installer.sh
 8d3e3e09b3d60ae465f305033b9e902e6d15e732b471affeaea554d55ee80c52  bcm28155-samsung-i9082.dtb
@@ -27,3 +27,5 @@ e04b13fc6211e194a08f8dcc819c10ae1c314c1c1ec8ebee2daccec098dc1ba5  src-parts/i908
 a9448ffe04c914960e2cdf25dea0d00dcd45f6e87be21aea17224a6483316ee6  src-parts/i9082-linux-6.12.121-zhaf-sources.zip.part-01
 293a6bc9cd641a9af81cea570f6506fb756e6637174069bb45d30cb69faf2051  src-parts/i9082-linux-6.12.121-zhaf-sources.zip.part-02
 677bf5c12392db812396616e9b85c7afe2aa09fe0afa7f715d4ba957d9253b8e  src-parts/i9082-linux-6.12.121-zhaf-sources.zip.part-03
+29a725da1f86a4bf47a5b28fbc831b69411d697fa10649112886a7e38d352234  boot-i9082-debian-6.12.121-bcm59056-binpatch4r2.img
+cd4c236ebce9f31a707b0cd4132696f6841a7dac3db3ac9d293cae7e18a1873f  GT-I9082-Debian-BCM59056-BinPatch4r2-Boot-TWRP.zip

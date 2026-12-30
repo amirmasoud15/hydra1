@@ -1,0 +1,257 @@
+#!/usr/bin/python3
+"""sys - system info and reboot menu (GT-I9082, Debian 12)."""
+import mmap
+import os
+import struct
+import subprocess
+import sys
+import termios
+import time
+import tty
+
+__version__ = "1.1.0"
+USAGE = "usage: sys [reboot | recovery | bootloader | poweroff | --help]"
+BOX, BAR, SHADE = "\033[0;44;37m", "\033[0;30;47m", "\033[0;40m"
+TXT, KEY, HEAD = "\033[22;30m", "\033[22;31m", "\033[1;37m"
+RESET = "\033[0m"
+
+# mode: (kernel reboot-mode names, keys to hold after power off)
+MODES = {
+    "recovery": (("recovery",), "Vol UP + Home + Power"),
+    "bootloader": (("bootloader", "download"), "Vol DOWN + Home + Power"),
+}
+MENU = {"1": "reboot", "2": "recovery", "3": "bootloader", "4": "poweroff"}
+LABELS = {"reboot": "Reboot", "recovery": "Reboot to Recovery",
+          "bootloader": "Reboot to Download mode", "poweroff": "Power off"}
+
+
+def read(path, default=""):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read().strip("\0\n ")
+    except OSError:
+        return default
+
+
+def kernel_argument(mode):
+    """Name the running kernel accepts for this mode, or None.
+
+    This kernel has no reboot-mode DT driver (no 'mode-<name>' nodes),
+    but its bcm281xx sec-reboot restart handler parses the reboot(2)
+    argument string directly: 'recovery' -> INFORM3 mode 4,
+    'download'/'bootloader' -> mode 1. So the argument always works.
+    """
+    return MODES[mode][0][0]
+
+
+def inform_poke(code):
+    """Write INFORM2/INFORM3 via /dev/mem mmap, then poke SECWD2.
+
+    SRAM mailbox at 0x34053000: INFORM2 @+0xFEC (0x12345678 = no-LPM),
+    INFORM3 @+0xFF0 (0x12345670|code). SECWD2 watchdog at 0x35002f40
+    (page 0x35002000, offset 0xF40) resets the SoC ~62 ms after the
+    EN|SRSTEN write, like the kernel restart handler does.
+    """
+    try:
+        fd = os.open("/dev/mem", os.O_RDWR)
+        sram = mmap.mmap(fd, 4096, prot=mmap.PROT_READ | mmap.PROT_WRITE,
+                         flags=mmap.MAP_SHARED, offset=0x34053000)
+        struct.pack_into("<I", sram, 0xFEC, 0x12345678)
+        struct.pack_into("<I", sram, 0xFF0, 0x12345670 | code)
+        sram.flush()
+        wd = mmap.mmap(fd, 4096, prot=mmap.PROT_READ | mmap.PROT_WRITE,
+                       flags=mmap.MAP_SHARED, offset=0x35002000)
+        val = struct.unpack_from("<I", wd, 0xF40)[0]
+        for _ in range(1000):
+            if not (val & 0x10000000):
+                break
+            time.sleep(0.00001)
+            val = struct.unpack_from("<I", wd, 0xF40)[0]
+        val &= 0xe2000000 | 0x10000000
+        val |= 0x08000000 | 0x04000000 | (0x8 << 20) | 0x8
+        struct.pack_into("<I", wd, 0xF40, val)
+        wd.flush()
+        return True
+    except (OSError, ValueError, struct.error):
+        return False
+
+
+def reboot_with_argument(action):
+    """Reboot into recovery/download via reboot(2) RESTART2 <arg>.
+
+    Goes through the kernel restart handler directly (no systemd
+    stop timeout, same fast path as reboot -f). Perl core syscall
+    passes the argument (on-device python has no _ctypes); falls
+    back to the INFORM mailbox + SECWD2 poke.
+    """
+    argument = MODES[action][0][0]
+    code = 4 if action == "recovery" else 1
+    try:
+        os.sync()
+    except OSError:
+        pass
+    try:
+        rc = subprocess.run(
+            ["perl", "-e",
+             "$r=syscall(88,0xfee1dead,672274793,0xA1B2C3D4,$ARGV[0]);"
+             "exit($r==-1?1:0)", "--", argument],
+            timeout=10).returncode
+        if rc == 0:
+            return 0            # rebooting (device going down)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if inform_poke(code):
+        return 0
+    print("Failed: could not reboot to " + action)
+    return 1
+
+
+def info():
+    mem = {}
+    for line in read("/proc/meminfo").splitlines():
+        key, value = line.split(":", 1)
+        mem[key] = int(value.split()[0]) // 1024
+    sec = int(float(read("/proc/uptime", "0").split()[0]))
+    st = os.statvfs("/")
+    gib = st.f_frsize / 2**30
+    lines = [
+        "Host    " + os.uname().nodename,
+        "Kernel  " + os.uname().release,
+        "Uptime  %dd %02dh %02dm" % (sec // 86400, sec // 3600 % 24,
+                                     sec // 60 % 60),
+        "RAM     %d / %d MB" % (mem.get("MemTotal", 0)
+                                - mem.get("MemAvailable", 0),
+                                mem.get("MemTotal", 0)),
+        "Disk    %.1f GB free of %.1f" % (st.f_bavail * gib,
+                                          st.f_blocks * gib),
+    ]
+    base = "/sys/class/power_supply"
+    for name in os.listdir(base) if os.path.isdir(base) else []:
+        path = base + "/" + name
+        if read(path + "/type") == "Battery":
+            lines.append("Battery %s%% %s" % (read(path + "/capacity", "?"),
+                                              read(path + "/status")))
+            break
+    return lines
+
+
+def draw(title, body):
+    """Grey dialog on a blue screen; body is a list of (text, colour)."""
+    try:
+        cols, rows = os.get_terminal_size()
+    except OSError:
+        cols, rows = 48, 30
+    cols = max(34, min(cols or 48, 80))
+    inner = cols - 8
+    edge = "+" + "-" * (inner + 2) + "+"
+    box = [BAR + edge]
+    for text, colour in [(title.center(inner), KEY), ("", TXT)] + body:
+        box.append(BAR + "| " + colour + text[:inner].ljust(inner) + TXT + " |"
+                   + SHADE + " ")
+    box.append(BAR + edge + SHADE + " ")
+    lines = [BOX + " " + x + BOX for x in box]
+    lines.append(BOX + "  " + SHADE + " " * len(edge) + BOX)
+    top = max(1, ((rows or 30) - len(lines)) // 2)
+    lines = [BOX + HEAD + " SAMBIAN  -  System"] + [BOX] * (top - 1) + lines
+    lines += [BOX] * ((rows or 30) - len(lines))
+    out = "".join("\033[%d;1H%s\033[K%s" % (n, BOX, "") + line + RESET
+                  for n, line in enumerate(lines[:rows or 30], 1))
+    sys.stdout.write("\033[2J" + out)
+    sys.stdout.flush()
+
+
+def getkey():
+    """One key press, no Enter needed."""
+    fd = sys.stdin.fileno()
+    if not os.isatty(fd):
+        return input()[:1].lower()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        key = os.read(fd, 1)
+        if not key:
+            raise EOFError
+        termios.tcflush(fd, termios.TCIFLUSH)   # swallow arrow-key leftovers
+        return key.decode("ascii", "replace").lower()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def execute(action, argument=None):
+    if action in MODES:             # recovery/bootloader: direct syscall
+        return reboot_with_argument(action)
+    cmd = ["systemctl", "poweroff" if action == "poweroff" else "reboot"]
+    try:
+        return subprocess.run(cmd, timeout=180).returncode
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print("Failed: %s" % e)
+        return 1
+
+
+def choose(action):
+    """Confirm and run. Return True if the system is going down."""
+    argument, body, real = None, [(LABELS[action] + "?", TXT)], action
+    if action in MODES:
+        argument = kernel_argument(action)
+        if not argument:            # be honest: power off and use the keys
+            real = "poweroff"
+            body = [("This kernel cannot select", KEY),
+                    ("this mode by software.", KEY), ("", TXT),
+                    ("Power off now, then hold:", TXT),
+                    (MODES[action][1], KEY)]
+    draw("Confirm", body + [("", TXT), ("y = yes    other = no", TXT)])
+    return getkey() == "y" and execute(real, argument) == 0
+
+
+def menu():
+    while True:
+        body = [(line, TXT) for line in info()] + [("", TXT)]
+        for key, action in MENU.items():
+            keys_only = action in MODES and not kernel_argument(action)
+            body.append(("%s  %s%s" % (key, LABELS[action],
+                                       " *" if keys_only else ""), TXT))
+        body += [("", TXT), ("* = needs hardware keys", KEY),
+                 ("r = refresh    q = quit", KEY)]
+        draw("System Menu", body)
+        key = getkey()
+        if key == "q":
+            return
+        if key in MENU and choose(MENU[key]):
+            return
+
+
+def main():
+    args = sys.argv[1:]
+    if args in (["-h"], ["--help"]):
+        print(USAGE)
+        return 0
+    if args and (len(args) > 1 or args[0] not in LABELS):
+        print(USAGE)
+        return 2
+    if os.geteuid() != 0:
+        try:
+            os.execv("/usr/bin/sudo", ["sudo", "--", sys.executable,
+                                       os.path.realpath(__file__)] + args)
+        except OSError:
+            print("Run: sudo sys")
+            return 1
+    if args:                        # direct command: no menu, no questions
+        action, argument = args[0], None
+        if action in MODES:
+            argument = kernel_argument(action)
+            if not argument:
+                print("Not supported by this kernel. Run 'sys poweroff', "
+                      "then hold " + MODES[action][1])
+                return 1
+        return execute(action, argument)
+    try:
+        menu()
+    except (KeyboardInterrupt, EOFError):
+        pass
+    finally:
+        sys.stdout.write(RESET + "\033[2J\033[H")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

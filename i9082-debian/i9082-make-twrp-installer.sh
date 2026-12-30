@@ -227,7 +227,6 @@ fi
 BACKUP=$BACKUP_DIR/stock_boot_backup_before_debian.img
 WIPE_SENTINELS="/sdcard/i9082-wipe-p19 /tmp/i9082-wipe-p19"
 TARGET_MNT=/tmp/i9082-target
-STAGE=/tmp/i9082-stage
 TARGET_MOUNTED=0
 
 OUTFD=/proc/self/fd/1
@@ -313,14 +312,22 @@ fi
 [ -b "$KERNEL_DEV" ] || abort "kernel device $KERNEL_DEV missing"
 
 mkdir -p "$TARGET_MNT" || abort "cannot create $TARGET_MNT"
+ZIP_REL=""
 MP=$(awk -v d="$P19_DEV" '$1 == d { print $2; exit }' /proc/mounts 2>/dev/null)
 if [ -n "$MP" ]; then
+    case "$ZIPFILE" in
+        "$MP"/*) ZIP_REL=${ZIPFILE#$MP} ;;
+    esac
     umount "$MP" >/dev/null 2>&1 || abort "cannot unmount $P19_DEV from $MP"
 fi
 mount "$P19_DEV" "$TARGET_MNT" >/dev/null 2>&1 || \
     mount -t ext4 "$P19_DEV" "$TARGET_MNT" >/dev/null 2>&1 || \
     abort "cannot mount $P19_DEV"
 TARGET_MOUNTED=1
+STAGE="$TARGET_MNT/.i9082-stage"
+if [ -n "$ZIP_REL" ] && [ -f "$TARGET_MNT$ZIP_REL" ]; then
+    ZIPFILE="$TARGET_MNT$ZIP_REL"
+fi
 
 MARKER="$TARGET_MNT/etc/i9082-debian-rootfs.sha256"
 REUSE=0
@@ -341,11 +348,24 @@ else
             abort "existing p19 data preserved, nothing erased. To restore this snapshot over it: create the wipe sentinel in TWRP (adb shell touch /tmp/i9082-wipe-p19), then flash again"
         fi
     fi
-    ui_print "Extracting snapshot rootfs into staging"
+    # If the ZIP itself lives on p19 (e.g. pushed to /root/restore.zip and
+    # run manually via adb - this recovery may have no mounted /sdcard or
+    # microSD), park it first so the wipe below cannot delete it mid-install.
+    ZIP_MOVED=""
+    case "$ZIPFILE" in
+        "$TARGET_MNT"/*)
+            if [ "$ZIPFILE" != "$TARGET_MNT/.i9082-restore.zip" ]; then
+                mv "$ZIPFILE" "$TARGET_MNT/.i9082-restore.zip" || abort "cannot set ZIP aside on p19"
+                ZIPFILE="$TARGET_MNT/.i9082-restore.zip"
+            fi
+            ZIP_MOVED=1 ;;
+    esac
+    # Stage on p19 itself, streamed straight from the ZIP: recovery /tmp
+    # is only a few hundred MiB tmpfs, far too small for tarball + tree.
+    ui_print "Extracting snapshot rootfs into staging on p19"
     rm -rf "$STAGE"
     mkdir -p "$STAGE" || abort "cannot create staging dir"
-    unzip -p "$ZIPFILE" "$ROOTFS_NAME" > /tmp/i9082-rootfs.tar.gz || abort "cannot extract rootfs entry"
-    tar -xzf /tmp/i9082-rootfs.tar.gz -C "$STAGE" || abort "rootfs tarball extraction failed"
+    unzip -p "$ZIPFILE" "$ROOTFS_NAME" | tar -xzf - -C "$STAGE" || abort "rootfs tarball extraction failed"
     [ -f "$STAGE/etc/debian_version" ] || abort "staged rootfs has no etc/debian_version"
     if [ ! -x "$STAGE/init" ] && [ ! -x "$STAGE/usr/lib/systemd/systemd" ]; then
         abort "staged rootfs has no executable init"
@@ -355,7 +375,10 @@ else
         cd "$TARGET_MNT" || abort "cannot enter target mount"
         rm -rf -- * 2>/dev/null
         for D in .[!.]*; do
-            [ -e "$D" ] && rm -rf "$D"
+            case "$D" in
+                .i9082-stage|.i9082-restore.zip) ;;
+                *) [ -e "$D" ] && rm -rf "$D" ;;
+            esac
         done
         cd /tmp || abort "cannot leave target mount"
         for SENTINEL in $WIPE_SENTINELS; do
@@ -366,7 +389,7 @@ else
     cp -a "$STAGE"/. "$TARGET_MNT"/ || abort "copying rootfs into p19 failed"
     mkdir -p "$TARGET_MNT/run" "$TARGET_MNT/dev" "$TARGET_MNT/proc" "$TARGET_MNT/sys"
     printf '%s\n' "$EXPECTED_ROOTFS_SHA256" > "$MARKER" || abort "cannot write rootfs marker"
-    rm -rf "$STAGE" /tmp/i9082-rootfs.tar.gz
+    rm -rf "$STAGE"
 fi
 sync
 
@@ -378,6 +401,7 @@ BSIZE=$(wc -c < /tmp/i9082-boot.img | awk '{print $1}')
 READBACK=$(head -c "$BSIZE" "$KERNEL_DEV" 2>/dev/null | sha256sum | awk '{print $1}')
 [ "$READBACK" = "$EXPECTED_BOOT_SHA256" ] || abort "boot readback hash mismatch"
 rm -f /tmp/i9082-boot.img
+if [ -n "${ZIP_MOVED:-}" ]; then rm -f "$ZIPFILE"; fi
 sync
 ui_print "Snapshot restore completed; reboot to test. Keep the boot backup safe."
 UPD_EOF

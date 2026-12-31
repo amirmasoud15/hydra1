@@ -159,7 +159,7 @@
  		bo = to_vc_kona_bo(&gem->base);
  
  		/* Ensure any in-flight V3D render into this BO has retired */
-@@ -3136,15 +3241,64 @@
+@@ -3136,15 +3241,87 @@
  
  		{
  			u64 bo_seq = READ_ONCE(bo->seqno);
@@ -174,10 +174,13 @@
 -			    bo->wfc_shown_h != fb->height ||
 -			    bo->wfc_shown_pitch != fb->pitches[0] ||
 -			    bo->wfc_shown_off != fb->offsets[0]) {
++			bool use_shadow = false;
++
 +			if (tiled) {
 +				struct vc_kona_detile_shadow *sh =
 +					&vc->detile_shadow[z];
 +				u32 cpp = fb->format->cpp[0];
++				int ret;
 +				size_t need = (size_t)fb->width * fb->height * cpp;
 +				size_t src_avail = gem->base.size > fb->offsets[0] ?
 +					gem->base.size - fb->offsets[0] : 0;
@@ -203,35 +206,55 @@
 +							"detile shadow alloc %zu failed\n", need);
 +					}
 +				}
++				if (sh->vaddr && !sh->umem_hdl) {
++					sh->umem_hdl = vc_khrn_umem_wrap(vc,
++									 (u32)sh->dma,
++									 (u32)sh->size);
++					if (sh->umem_hdl)
++						dev_info_ratelimited(vc->drm.dev,
++							"detile shadow umem=0x%x dma=%pad size=%zu\n",
++							sh->umem_hdl, &sh->dma, sh->size);
++				}
 +				if (sh->vaddr && sh->umem_hdl) {
 +					vc_kona_detile_copy(sh->vaddr,
 +							    gem->vaddr + fb->offsets[0],
 +							    src_avail, fb->width,
 +							    fb->height, cpp);
 +					vc_khrn_umem_acquire(vc, sh->umem_hdl);
-+					vc_khrn_task_show(vc, stream_hdl, khrn_fmt,
-+							  fb->width, fb->height,
-+							  fb->width * cpp,
-+							  sh->umem_hdl, 0, NULL);
-+					bo->wfc_shown_epoch = vc->wfc_epoch;
-+					bo->wfc_shown_seqno = bo_seq;
-+					bo->wfc_shown_fmt = khrn_fmt;
-+					bo->wfc_shown_w = fb->width;
-+					bo->wfc_shown_h = fb->height;
++					ret = vc_khrn_task_show(vc, stream_hdl, khrn_fmt,
++							    fb->width, fb->height,
++							    fb->width * cpp,
++							    sh->umem_hdl, 0, NULL);
++					if (ret)
++						dev_warn_ratelimited(vc->drm.dev,
++							"detile task_show ret=%d\n", ret);
++					use_shadow = !ret;
++					if (use_shadow) {
++						bo->wfc_shown_epoch = vc->wfc_epoch;
++						bo->wfc_shown_seqno = bo_seq;
++						bo->wfc_shown_fmt = khrn_fmt;
++						bo->wfc_shown_w = fb->width;
++						bo->wfc_shown_h = fb->height;
 +					bo->wfc_shown_pitch = fb->width * cpp;
 +					bo->wfc_shown_off = 0;
++						dev_info_once(vc->drm.dev,
++							      "detile show: umem=0x%x %ux%u pitch=%u src_avail=%zu\n",
++							      sh->umem_hdl, fb->width, fb->height,
++							      fb->width * cpp, src_avail);
++					}
 +				}
-+			} else if (!bo_seq || bo->wfc_shown_epoch != vc->wfc_epoch ||
++			}
++			if (!use_shadow && (!bo_seq || bo->wfc_shown_epoch != vc->wfc_epoch ||
 +				   bo->wfc_shown_seqno != bo_seq ||
 +				   bo->wfc_shown_fmt != khrn_fmt ||
 +				   bo->wfc_shown_w != fb->width ||
 +				   bo->wfc_shown_h != fb->height ||
 +				   bo->wfc_shown_pitch != fb->pitches[0] ||
-+				   bo->wfc_shown_off != fb->offsets[0]) {
++				   bo->wfc_shown_off != fb->offsets[0])) {
  				vc_khrn_umem_acquire(vc, bo->vc_umem_hdl);
  				vc_khrn_task_show(vc, stream_hdl, khrn_fmt,
  						  fb->width, fb->height, fb->pitches[0],
-@@ -3359,6 +3513,22 @@
+@@ -3359,6 +3536,22 @@
  	.atomic_update = vc_kona_plane_atomic_update,
  };
  
@@ -254,7 +277,7 @@
  static const struct drm_plane_funcs vc_kona_plane_funcs = {
  	.update_plane = drm_atomic_helper_update_plane,
  	.disable_plane = drm_atomic_helper_disable_plane,
-@@ -3366,6 +3536,7 @@
+@@ -3366,6 +3559,7 @@
  	.reset = drm_atomic_helper_plane_reset,
  	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
  	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
@@ -262,7 +285,7 @@
  };
  
  static const u32 vc_kona_formats[] = {
-@@ -3376,8 +3547,70 @@
+@@ -3376,8 +3570,70 @@
  	DRM_FORMAT_RGB565,
  };
  
@@ -334,7 +357,7 @@
  	.atomic_check = drm_atomic_helper_check,
  	.atomic_commit = drm_atomic_helper_commit,
  };
-@@ -3500,7 +3733,7 @@
+@@ -3500,7 +3756,7 @@
  					       &vc_kona_plane_funcs,
  					       vc_kona_formats,
  					       ARRAY_SIZE(vc_kona_formats),

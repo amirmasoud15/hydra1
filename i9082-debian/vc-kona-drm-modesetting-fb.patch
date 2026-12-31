@@ -448,21 +448,76 @@
  static void vc_kona_flush_wfc(struct vc_kona_drm *vc, struct drm_crtc *crtc)
  {
  	struct drm_plane *ordered[VC_KONA_NUM_PLANES] = {};
-@@ -3108,6 +3333,13 @@
- 		if (!khrn_fmt)
- 			continue;
+@@ -3079,6 +3304,15 @@
  
+ 	mutex_lock(&vc->wfc_mutex);
+ 	scene.commit_count = ++vc->wfc_commit_count;
++	{
++		u32 _np = 0, _i;
++
++		for (_i = 0; _i < VC_KONA_NUM_PLANES; _i++)
++			if (ordered[_i])
++				_np++;
++		dev_info_ratelimited(vc->drm.dev,
++			"flush_wfc commit=%u planes=%u\n", scene.commit_count, _np);
++	}
+ 
+ 	for (z = 0; z < VC_KONA_NUM_PLANES; z++) {
+ 		struct drm_plane_state *ps;
+@@ -3101,12 +3335,27 @@
+ 		ps = plane->state;
+ 		fb = ps->fb;
+ 		gem = drm_fb_dma_get_gem_obj(fb, 0);
+-		if (!gem || !fb->format)
++		if (!gem || !fb->format) {
++			dev_warn_ratelimited(vc->drm.dev,
++				"flush_wfc skip z=%u: gem=%p fmt=%p\n", z,
++				gem, fb ? fb->format : NULL);
+ 			continue;
++		}
+ 
+ 		khrn_fmt = vc_drm_fmt_to_khrn(fb->format->format, &has_alpha);
+-		if (!khrn_fmt)
++		if (!khrn_fmt) {
++			dev_warn_ratelimited(vc->drm.dev,
++				"flush_wfc skip z=%u: no khrn fmt for %p4cc\n", z,
++				&fb->format->format);
+ 			continue;
++		}
++
 +		if (fb->modifier != DRM_FORMAT_MOD_LINEAR &&
 +		    fb->modifier != DRM_FORMAT_MOD_INVALID) {
 +			dev_warn_ratelimited(vc->drm.dev,
 +				"WFCI scanout fb modifier=0x%llx (expected LINEAR); pitch-based stream may be scrambled\n",
 +				(unsigned long long)fb->modifier);
 +		}
-+
+ 
  		bo = to_vc_kona_bo(&gem->base);
  
- 		/* Ensure any in-flight V3D render into this BO has retired */
-@@ -3136,15 +3368,119 @@
+@@ -3124,27 +3373,145 @@
+ 		if (!bo->vc_umem_hdl) {
+ 			bo->vc_umem_hdl = vc_khrn_umem_wrap(vc, (u32)gem->dma_addr,
+ 							    (u32)gem->base.size);
+-			if (!bo->vc_umem_hdl)
++			if (!bo->vc_umem_hdl) {
++				dev_warn_ratelimited(vc->drm.dev,
++					"flush_wfc skip z=%u: BO umem_wrap failed dma=%pad size=%zu mod=0x%llx\n",
++					z, &gem->dma_addr, gem->base.size,
++					(unsigned long long)bo->modifier);
+ 				continue;
++			}
+ 		}
+ 
+ 		if (!bo->wfc_stream) {
+ 			bo->wfc_stream = vc_wfc_stream_create_locked(vc);
+-			if (!bo->wfc_stream)
++			if (!bo->wfc_stream) {
++				dev_warn_ratelimited(vc->drm.dev,
++					"flush_wfc skip z=%u: stream create failed dma=%pad\n",
++					z, &gem->dma_addr);
+ 				continue;
++			}
+ 		}
  
  		{
  			u64 bo_seq = READ_ONCE(bo->seqno);
@@ -477,6 +532,11 @@
 -			    bo->wfc_shown_h != fb->height ||
 -			    bo->wfc_shown_pitch != fb->pitches[0] ||
 -			    bo->wfc_shown_off != fb->offsets[0]) {
++			dev_info_ratelimited(vc->drm.dev,
++				"flush_wfc plane z=%u %ux%u mod=0x%llx seq=%llu tiled=%d stream=0x%x\n",
++				z, fb->width, fb->height,
++				(unsigned long long)fb->modifier,
++				(unsigned long long)bo_seq, tiled, stream_hdl);
 +			bool use_shadow = false;
 +
 +			if (tiled) {
@@ -589,7 +649,17 @@
  				vc_khrn_umem_acquire(vc, bo->vc_umem_hdl);
  				vc_khrn_task_show(vc, stream_hdl, khrn_fmt,
  						  fb->width, fb->height, fb->pitches[0],
-@@ -3359,6 +3695,22 @@
+@@ -3306,6 +3673,9 @@
+ 
+ 	if (crtc->state->event) {
+ 		spin_lock_irq(&crtc->dev->event_lock);
++		dev_info_ratelimited(crtc->dev->dev,
++			"atomic_flush vblank event seq=%llu\n",
++			(unsigned long long)drm_crtc_vblank_count(crtc));
+ 		drm_crtc_send_vblank_event(crtc, crtc->state->event);
+ 		crtc->state->event = NULL;
+ 		spin_unlock_irq(&crtc->dev->event_lock);
+@@ -3359,6 +3729,22 @@
  	.atomic_update = vc_kona_plane_atomic_update,
  };
  
@@ -612,7 +682,7 @@
  static const struct drm_plane_funcs vc_kona_plane_funcs = {
  	.update_plane = drm_atomic_helper_update_plane,
  	.disable_plane = drm_atomic_helper_disable_plane,
-@@ -3366,6 +3718,7 @@
+@@ -3366,6 +3752,7 @@
  	.reset = drm_atomic_helper_plane_reset,
  	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
  	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
@@ -620,7 +690,7 @@
  };
  
  static const u32 vc_kona_formats[] = {
-@@ -3376,8 +3729,70 @@
+@@ -3376,8 +3763,70 @@
  	DRM_FORMAT_RGB565,
  };
  
@@ -692,7 +762,7 @@
  	.atomic_check = drm_atomic_helper_check,
  	.atomic_commit = drm_atomic_helper_commit,
  };
-@@ -3443,6 +3858,13 @@
+@@ -3443,6 +3892,13 @@
  	if (!vc->retire_wq)
  		return -ENOMEM;
  
@@ -706,7 +776,7 @@
  	for (i = 0; i < VC_KONA_EXEC_SLOTS; i++) {
  		vc->slots[i].vc = vc;
  		INIT_WORK(&vc->slots[i].retire_work, vc_kona_retire_work);
-@@ -3500,7 +3922,7 @@
+@@ -3500,7 +3956,7 @@
  					       &vc_kona_plane_funcs,
  					       vc_kona_formats,
  					       ARRAY_SIZE(vc_kona_formats),
@@ -715,7 +785,7 @@
  		if (ret)
  			goto err_vchiq;
  
-@@ -3580,6 +4002,8 @@
+@@ -3580,6 +4036,8 @@
  	}
  err_wq:
  	destroy_workqueue(vc->retire_wq);
@@ -724,7 +794,7 @@
  	return ret;
  }
  
-@@ -3593,6 +4017,8 @@
+@@ -3593,6 +4051,8 @@
  	drm_atomic_helper_shutdown(&vc->drm);
  	flush_workqueue(vc->retire_wq);
  	destroy_workqueue(vc->retire_wq);

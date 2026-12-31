@@ -1,0 +1,122 @@
+--- a/drivers/gpu/drm/broadcom/vc_kona_drm.c
++++ b/drivers/gpu/drm/broadcom/vc_kona_drm.c
+@@ -1791,6 +1791,9 @@
+ 		return -ENOENT;
+ 
+ 	to_vc_kona_bo(obj)->modifier = args->modifier;
++	dev_info_ratelimited(drm->dev,
++			     "set_tiling handle=%u modifier=0x%llx size=%zu\n",
++			     args->handle, (u64)args->modifier, obj->size);
+ 	drm_gem_object_put(obj);
+ 	return 0;
+ }
+@@ -3108,6 +3111,13 @@
+ 		if (!khrn_fmt)
+ 			continue;
+ 
++		if (fb->modifier != DRM_FORMAT_MOD_LINEAR &&
++		    fb->modifier != DRM_FORMAT_MOD_INVALID) {
++			dev_warn_ratelimited(vc->drm.dev,
++				"WFCI scanout fb modifier=0x%llx (expected LINEAR); pitch-based stream may be scrambled\n",
++				(unsigned long long)fb->modifier);
++		}
++
+ 		bo = to_vc_kona_bo(&gem->base);
+ 
+ 		/* Ensure any in-flight V3D render into this BO has retired */
+@@ -3359,6 +3369,22 @@
+ 	.atomic_update = vc_kona_plane_atomic_update,
+ };
+ 
++/*
++ * WFCI/HVS scanout on Kona is pitch-based linear only (see
++ * vc_kona_flush_wfc(): vc_khrn_task_show takes fmt/w/h/pitch).
++ * Accept LINEAR plus the legacy DRM_FORMAT_MOD_INVALID used by
++ * pre-modifier AddFB userspace (translated in vc_kona_fb_create).
++ * VC4 tiled modifiers are rejected here; the core otherwise
++ * rejects them silently (only drm_dbg_kms in
++ * drm_gem_fb_init_with_funcs() -> drm_any_plane_has_format()).
++ */
++static bool vc_kona_plane_format_mod_supported(struct drm_plane *plane,
++					       u32 format, u64 modifier)
++{
++	return modifier == DRM_FORMAT_MOD_LINEAR ||
++	       modifier == DRM_FORMAT_MOD_INVALID;
++}
++
+ static const struct drm_plane_funcs vc_kona_plane_funcs = {
+ 	.update_plane = drm_atomic_helper_update_plane,
+ 	.disable_plane = drm_atomic_helper_disable_plane,
+@@ -3366,6 +3392,7 @@
+ 	.reset = drm_atomic_helper_plane_reset,
+ 	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
+ 	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
++	.format_mod_supported = vc_kona_plane_format_mod_supported,
+ };
+ 
+ static const u32 vc_kona_formats[] = {
+@@ -3376,8 +3403,54 @@
+ 	DRM_FORMAT_RGB565,
+ };
+ 
++static const u64 vc_kona_plane_modifiers[] = {
++	DRM_FORMAT_MOD_LINEAR,
++	DRM_FORMAT_MOD_INVALID,
++};
++
++/*
++ * Wrapper around drm_gem_fb_create() that (a) translates the legacy
++ * DRM_FORMAT_MOD_INVALID modifier to LINEAR so pre-modifier AddFB
++ * userspace is not rejected, and (b) logs every failure with the
++ * format/modifier/pitch/BO size, which the core otherwise only
++ * reports via drm_dbg_kms (invisible in dmesg by default). This is
++ * what made Xorg modesetting fail with a bare
++ * "failed to add fb -22" and no kernel log.
++ */
++static struct drm_framebuffer *
++vc_kona_fb_create(struct drm_device *dev, struct drm_file *file_priv,
++		  const struct drm_mode_fb_cmd2 *mode_cmd)
++{
++	struct drm_mode_fb_cmd2 cmd = *mode_cmd;
++	struct drm_framebuffer *fb;
++
++	if (cmd.modifier[0] == DRM_FORMAT_MOD_INVALID)
++		cmd.modifier[0] = DRM_FORMAT_MOD_LINEAR;
++
++	fb = drm_gem_fb_create(dev, file_priv, &cmd);
++	if (IS_ERR(fb)) {
++		struct drm_gem_object *obj;
++		u64 bo_modifier = DRM_FORMAT_MOD_INVALID;
++		size_t bo_size = 0;
++
++		obj = drm_gem_object_lookup(file_priv, cmd.handles[0]);
++		if (obj) {
++			bo_modifier = to_vc_kona_bo(obj)->modifier;
++			bo_size = obj->size;
++			drm_gem_object_put(obj);
++		}
++		dev_err_ratelimited(dev->dev,
++			"fb_create failed (%ld): fmt=%p4cc modifier=0x%llx bo_modifier=0x%llx %ux%u handle0=%u pitch0=%u off0=%u bo_size=%zu\n",
++			PTR_ERR(fb), &cmd.pixel_format,
++			(u64)mode_cmd->modifier[0], bo_modifier,
++			cmd.width, cmd.height, cmd.handles[0],
++			cmd.pitches[0], cmd.offsets[0], bo_size);
++	}
++	return fb;
++}
++
+ static const struct drm_mode_config_funcs vc_kona_mode_config_funcs = {
+-	.fb_create = drm_gem_fb_create,
++	.fb_create = vc_kona_fb_create,
+ 	.atomic_check = drm_atomic_helper_check,
+ 	.atomic_commit = drm_atomic_helper_commit,
+ };
+@@ -3500,7 +3573,7 @@
+ 					       &vc_kona_plane_funcs,
+ 					       vc_kona_formats,
+ 					       ARRAY_SIZE(vc_kona_formats),
+-					       NULL, ptype, NULL);
++					       vc_kona_plane_modifiers, ptype, NULL);
+ 		if (ret)
+ 			goto err_vchiq;
+ 

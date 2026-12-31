@@ -1,0 +1,8 @@
+Package {
+    name: "telmgr"
+    entry: "telmgr.main"
+    ffi: Ffi {
+        symbols: ["mmap", "munmap", "close", "telmgr_read_buffer", "telmgr_tx_buffer"]
+        common: Link { c_sources: ["telmgr_sys.c"] }
+    }
+}

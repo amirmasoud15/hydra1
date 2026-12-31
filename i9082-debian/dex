@@ -29,7 +29,9 @@ if [ ! -f "$CONF/99-modesetting.conf" ]; then
   echo "dex: WARNING: $CONF/99-modesetting.conf missing, Xorg may use fbdev" >&2
 fi
 
+STARTED_X=0
 if ! pgrep -x Xorg >/dev/null 2>&1; then
+  STARTED_X=1
   nohup startx -- :0 vt1 -keeptty > /tmp/lxde.log 2>&1 &
   i=0
   while [ $i -lt 15 ]; do
@@ -37,7 +39,7 @@ if ! pgrep -x Xorg >/dev/null 2>&1; then
     sleep 1
     i=$((i + 1))
   done
-  sleep 2
+  sleep 6
 fi
 
 if ! pgrep -x x11vnc >/dev/null 2>&1; then
@@ -47,16 +49,20 @@ if ! pgrep -x x11vnc >/dev/null 2>&1; then
   sleep 1
 fi
 
-# Force a full repaint after LXDE starts: the first present can be a
-# mostly black partial frame, and Xorg will not repaint an idle desktop.
-# A VT cycle (away and back) makes Xorg/modeset repaint everything.
+# Force a full repaint ONLY right after dex itself started Xorg: the
+# first present can be a mostly black partial frame, and Xorg will not
+# repaint an idle desktop. A VT cycle (away and back) makes Xorg/modeset
+# repaint everything. Never cycle when reusing an already-running Xorg:
+# that can strand the screen on the tty2 login prompt.
+if [ "$STARTED_X" = 1 ]; then
 python3 -c "
 import os, fcntl, time
 fd = os.open('/dev/tty1', os.O_RDWR)
 fcntl.ioctl(fd, 0x5606, 2); fcntl.ioctl(fd, 0x5607, 2); time.sleep(1)
 fcntl.ioctl(fd, 0x5606, 1); fcntl.ioctl(fd, 0x5607, 1)
 " 2>/dev/null || true
-sleep 2
+sleep 3
+fi
 
 IP=$(hostname -I | awk '{print $1}')
 echo "DEX is UP!"

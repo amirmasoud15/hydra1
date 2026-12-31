@@ -1,8 +1,81 @@
 --- a/drivers/gpu/drm/broadcom/vc_kona_drm.c
 +++ b/drivers/gpu/drm/broadcom/vc_kona_drm.c
-@@ -1791,6 +1791,9 @@
+@@ -356,6 +356,13 @@
+ 	bool overflow;
+ };
+ 
++struct vc_kona_detile_shadow {
++	void *vaddr;
++	dma_addr_t dma;
++	size_t size;
++	u32 umem_hdl;
++};
++
+ struct vc_kona_drm {
+ 	struct drm_device drm;
+ 	struct drm_plane planes[VC_KONA_NUM_PLANES];
+@@ -393,6 +400,13 @@
+ 	u32 wfc_reply_len;
+ 	struct wfc_commit_scene_msg wfc_commit_msg;
+ 
++	/* Linear shadow buffers used to detile VC4_T_TILED scanout BOs
++	 * (WFCI streams here are pitch-linear). Lazily allocated in
++	 * vc_kona_flush_wfc() under wfc_mutex and never freed;
++	 * firmware umem handles leak on grow (handful of planes).
++	 */
++	struct vc_kona_detile_shadow detile_shadow[VC_KONA_NUM_PLANES];
++
+ 	/* VCHIQ 'dspc' v2 LCD panel power control */
+ 	struct mutex dspc_mutex;
+ 	unsigned int dspc_svc;
+@@ -1790,7 +1804,54 @@
+ 	if (!obj)
  		return -ENOENT;
  
++	/*
++	 * GBM creates the scanout BO with the linear size but labels it
++	 * VC4_T_TILED; gallium then renders with tiled addressing past
++	 * the end of the allocation, which can fault the V3D job in
++	 * firmware (its seqno then never completes and clients wait
++	 * forever). Grow undersized tiled BOs (scanout-sized, i.e.
++	 * >= 1 MiB and not tile-aligned) to a tiled-safe size. This runs
++	 * before userspace maps or renders into the BO.
++	 */
++	if (args->modifier == DRM_FORMAT_MOD_BROADCOM_VC4_T_TILED &&
++	    obj->size >= 1024 * 1024 && (obj->size % (64 * 64 * 4)) != 0) {
++		struct vc_kona_bo *bo = to_vc_kona_bo(obj);
++		struct drm_gem_dma_object *dma_obj = &bo->base;
++		size_t tiles = DIV_ROUND_UP(obj->size, (size_t)(64 * 64 * 4));
++		size_t old_size = obj->size;
++		size_t need = (tiles + DIV_ROUND_UP(tiles, (size_t)8) + 16)*
++			      (64 * 64 * 4);
++		dma_addr_t new_dma;
++		void *new_vaddr;
++
++		new_vaddr = dma_alloc_coherent(drm->dev, need, &new_dma,
++					       GFP_KERNEL);
++		if (!new_vaddr) {
++			dev_warn(drm->dev,
++				 "set_tiling: BO pad alloc %zu failed\n", need);
++		} else {
++			memset(new_vaddr, 0, need);
++			dma_free_coherent(drm->dev, old_size, dma_obj->vaddr,
++					  dma_obj->dma_addr);
++			dma_obj->vaddr = new_vaddr;
++			dma_obj->dma_addr = new_dma;
++			obj->size = need;
++			bo->vc_umem_hdl = 0;
++			bo->wfc_stream = 0;
++			bo->wfc_shown_seqno = 0;
++			bo->wfc_shown_epoch = 0;
++			bo->wfc_shown_fmt = 0;
++			bo->wfc_shown_pitch = 0;
++			dev_info(drm->dev,
++				 "set_tiling: padded tiled BO handle=%u %zu -> %zu bytes\n",
++				 args->handle, old_size, need);
++		}
++	}
++
  	to_vc_kona_bo(obj)->modifier = args->modifier;
 +	dev_info_ratelimited(drm->dev,
 +			     "set_tiling handle=%u modifier=0x%llx size=%zu\n",
@@ -10,7 +83,69 @@
  	drm_gem_object_put(obj);
  	return 0;
  }
-@@ -3108,6 +3111,13 @@
+@@ -1842,7 +1903,8 @@
+ 
+ 	timeout = args->timeout_ns ?
+ 		  nsecs_to_jiffies(min_t(u64, args->timeout_ns, 5ULL * NSEC_PER_SEC)) :
+-		  0;
++		  msecs_to_jiffies(5000); /* never wait forever: a wedged firmware
++		  * job must not pin clients in D-state */
+ 	ret = dma_fence_wait_timeout(fence, true, timeout);
+ 	dma_fence_put(fence);
+ 	if (ret == 0)
+@@ -1880,7 +1942,8 @@
+ 
+ 	timeout = args->timeout_ns ?
+ 		  nsecs_to_jiffies(min_t(u64, args->timeout_ns, 5ULL * NSEC_PER_SEC)) :
+-		  0;
++		  msecs_to_jiffies(5000); /* never wait forever: a wedged firmware
++		  * job must not pin clients in D-state */
+ 	ret = dma_fence_wait_timeout(fence, true, timeout);
+ 	dma_fence_put(fence);
+ 	drm_gem_object_put(obj);
+@@ -3044,6 +3107,41 @@
+ 	}
+ }
+ 
++/*
++ * Copy a VC4_T_TILED image (64x64 texel tiles, row-major tile order,
++ * row-major texels inside a tile) into a linear width*cpp pitch buffer.
++ * Reads are clamped to src_size: GBM creates the scanout BO with the
++ * linear size while labelling it T_TILED, so trailing edge tiles may
++ * lie outside the allocation.
++ */
++static void vc_kona_detile_copy(void *dst, const void *src, size_t src_size,
++				u32 width, u32 height, u32 cpp)
++{
++	const u32 tile = 64;
++	u32 tile_cols = DIV_ROUND_UP(width, tile);
++	size_t tile_bytes = (size_t)tile * tile * cpp;
++	u32 tx, ty, r;
++
++	for (ty = 0; ty < height; ty += tile) {
++		for (tx = 0; tx < width; tx += tile) {
++			u32 tile_idx = (ty / tile) * tile_cols + (tx / tile);
++			size_t tile_base = (size_t)tile_idx * tile_bytes;
++			u32 rows = min(tile, height - ty);
++			u32 cols = min(tile, width - tx) * cpp;
++
++			for (r = 0; r < rows; r++) {
++				size_t off = tile_base + (size_t)r * tile * cpp;
++
++				if (off + cols > src_size)
++					break;
++				memcpy((u8 *)dst +
++				       ((size_t)(ty + r) * width + tx) * cpp,
++				       (const u8 *)src + off, cols);
++			}
++		}
++	}
++}
++
+ static void vc_kona_flush_wfc(struct vc_kona_drm *vc, struct drm_crtc *crtc)
+ {
+ 	struct drm_plane *ordered[VC_KONA_NUM_PLANES] = {};
+@@ -3108,6 +3206,13 @@
  		if (!khrn_fmt)
  			continue;
  
@@ -24,7 +159,79 @@
  		bo = to_vc_kona_bo(&gem->base);
  
  		/* Ensure any in-flight V3D render into this BO has retired */
-@@ -3359,6 +3369,22 @@
+@@ -3136,15 +3241,64 @@
+ 
+ 		{
+ 			u64 bo_seq = READ_ONCE(bo->seqno);
++			bool tiled = (bo->modifier ==
++				      DRM_FORMAT_MOD_BROADCOM_VC4_T_TILED);
+ 
+ 			stream_hdl = bo->wfc_stream;
+-			if (!bo_seq || bo->wfc_shown_epoch != vc->wfc_epoch ||
+-			    bo->wfc_shown_seqno != bo_seq ||
+-			    bo->wfc_shown_fmt != khrn_fmt ||
+-			    bo->wfc_shown_w != fb->width ||
+-			    bo->wfc_shown_h != fb->height ||
+-			    bo->wfc_shown_pitch != fb->pitches[0] ||
+-			    bo->wfc_shown_off != fb->offsets[0]) {
++			if (tiled) {
++				struct vc_kona_detile_shadow *sh =
++					&vc->detile_shadow[z];
++				u32 cpp = fb->format->cpp[0];
++				size_t need = (size_t)fb->width * fb->height * cpp;
++				size_t src_avail = gem->base.size > fb->offsets[0] ?
++					gem->base.size - fb->offsets[0] : 0;
++
++				if (!sh->vaddr || sh->size < need) {
++					void *nv;
++					dma_addr_t nd;
++
++					nv = dma_alloc_coherent(vc->drm.dev, need, &nd,
++								GFP_KERNEL);
++					if (nv) {
++						if (sh->vaddr)
++							dma_free_coherent(vc->drm.dev,
++										sh->size,
++										sh->vaddr, sh->dma);
++						sh->vaddr = nv;
++						sh->dma = nd;
++						sh->size = need;
++						sh->umem_hdl = vc_khrn_umem_wrap(vc,
++									     (u32)nd, (u32)need);
++					} else {
++						dev_warn_ratelimited(vc->drm.dev,
++							"detile shadow alloc %zu failed\n", need);
++					}
++				}
++				if (sh->vaddr && sh->umem_hdl) {
++					vc_kona_detile_copy(sh->vaddr,
++							    gem->vaddr + fb->offsets[0],
++							    src_avail, fb->width,
++							    fb->height, cpp);
++					vc_khrn_umem_acquire(vc, sh->umem_hdl);
++					vc_khrn_task_show(vc, stream_hdl, khrn_fmt,
++							  fb->width, fb->height,
++							  fb->width * cpp,
++							  sh->umem_hdl, 0, NULL);
++					bo->wfc_shown_epoch = vc->wfc_epoch;
++					bo->wfc_shown_seqno = bo_seq;
++					bo->wfc_shown_fmt = khrn_fmt;
++					bo->wfc_shown_w = fb->width;
++					bo->wfc_shown_h = fb->height;
++					bo->wfc_shown_pitch = fb->width * cpp;
++					bo->wfc_shown_off = 0;
++				}
++			} else if (!bo_seq || bo->wfc_shown_epoch != vc->wfc_epoch ||
++				   bo->wfc_shown_seqno != bo_seq ||
++				   bo->wfc_shown_fmt != khrn_fmt ||
++				   bo->wfc_shown_w != fb->width ||
++				   bo->wfc_shown_h != fb->height ||
++				   bo->wfc_shown_pitch != fb->pitches[0] ||
++				   bo->wfc_shown_off != fb->offsets[0]) {
+ 				vc_khrn_umem_acquire(vc, bo->vc_umem_hdl);
+ 				vc_khrn_task_show(vc, stream_hdl, khrn_fmt,
+ 						  fb->width, fb->height, fb->pitches[0],
+@@ -3359,6 +3513,22 @@
  	.atomic_update = vc_kona_plane_atomic_update,
  };
  
@@ -47,7 +254,7 @@
  static const struct drm_plane_funcs vc_kona_plane_funcs = {
  	.update_plane = drm_atomic_helper_update_plane,
  	.disable_plane = drm_atomic_helper_disable_plane,
-@@ -3366,6 +3392,7 @@
+@@ -3366,6 +3536,7 @@
  	.reset = drm_atomic_helper_plane_reset,
  	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
  	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
@@ -55,7 +262,7 @@
  };
  
  static const u32 vc_kona_formats[] = {
-@@ -3376,8 +3403,70 @@
+@@ -3376,8 +3547,70 @@
  	DRM_FORMAT_RGB565,
  };
  
@@ -127,7 +334,7 @@
  	.atomic_check = drm_atomic_helper_check,
  	.atomic_commit = drm_atomic_helper_commit,
  };
-@@ -3500,7 +3589,7 @@
+@@ -3500,7 +3733,7 @@
  					       &vc_kona_plane_funcs,
  					       vc_kona_formats,
  					       ARRAY_SIZE(vc_kona_formats),

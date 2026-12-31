@@ -36,7 +36,15 @@
  	/* VCHIQ 'dspc' v2 LCD panel power control */
  	struct mutex dspc_mutex;
  	unsigned int dspc_svc;
-@@ -453,6 +468,22 @@
+@@ -446,6 +461,7 @@
+ 
+ 	/* Pipelined 3D job slots & dma_fence retirement */
+ 	struct workqueue_struct *retire_wq;
++	struct workqueue_struct *put_wq;
+ 	struct vc_kona_job_slot slots[VC_KONA_EXEC_SLOTS];
+ 	u32 slot_head;
+ 	u64 fence_context;
+@@ -453,6 +469,22 @@
  	atomic64_t next_seqno;
  	u64 finished_seqno;
  	u64 finished_render_id;
@@ -59,7 +67,40 @@
  };
  
  static inline struct vc_kona_drm *to_vc_kona(struct drm_device *drm)
-@@ -1521,8 +1552,35 @@
+@@ -1513,6 +1545,32 @@
+ 	return &f->base;
+ }
+ 
++struct vc_kona_put_work {
++	struct work_struct work;
++	struct drm_gem_object **bos;
++	u32 bo_count;
++};
++
++/*
++ * BO release runs on its own workqueue: drm_gem_object_put() may enter
++ * vc_kona_gem_free_object(), which waits on bo->last_fence -- possibly a
++ * fence of a NEWER job whose retire work is queued behind this one on the
++ * ordered retire queue. Putting BOs inline in retire can therefore
++ * deadlock the retire thread (r9 fence-early signalling widened the race).
++ */
++static void vc_kona_put_bos_work(struct work_struct *work)
++{
++	struct vc_kona_put_work *pw = container_of(work, struct vc_kona_put_work, work);
++	u32 i;
++
++	for (i = 0; i < pw->bo_count; i++) {
++		if (pw->bos[i])
++			drm_gem_object_put(pw->bos[i]);
++	}
++	kvfree(pw->bos);
++	kfree(pw);
++}
++
+ static void vc_kona_retire_work(struct work_struct *work)
+ {
+ 	struct vc_kona_job_slot *slot =
+@@ -1521,8 +1579,35 @@
  	int kh_ret;
  	u32 i;
  
@@ -95,7 +136,7 @@
  		if (kh_ret) {
  			dev_err_ratelimited(vc->drm.dev,
  					    "V3D KHST wait failed (%d, seq=%llu, id=%llu)\n",
-@@ -1543,25 +1601,6 @@
+@@ -1543,32 +1628,22 @@
  	if (slot->render_id > READ_ONCE(vc->finished_render_id))
  		WRITE_ONCE(vc->finished_render_id, slot->render_id);
  
@@ -120,8 +161,28 @@
 -	}
  
  	if (slot->bos) {
- 		for (i = 0; i < slot->bo_count; i++) {
-@@ -1790,7 +1829,54 @@
+-		for (i = 0; i < slot->bo_count; i++) {
+-			if (slot->bos[i])
+-				drm_gem_object_put(slot->bos[i]);
++		struct vc_kona_put_work *pw = kmalloc(sizeof(*pw), GFP_KERNEL);
++
++		if (pw) {
++			pw->bos = slot->bos;
++			pw->bo_count = slot->bo_count;
++			INIT_WORK(&pw->work, vc_kona_put_bos_work);
++			queue_work(vc->put_wq, &pw->work);
++		} else {
++			for (i = 0; i < slot->bo_count; i++) {
++				if (slot->bos[i])
++					drm_gem_object_put(slot->bos[i]);
++			}
++			kvfree(slot->bos);
+ 		}
+-		kvfree(slot->bos);
+ 		slot->bos = NULL;
+ 		slot->bo_count = 0;
+ 	}
+@@ -1790,7 +1865,54 @@
  	if (!obj)
  		return -ENOENT;
  
@@ -176,7 +237,7 @@
  	drm_gem_object_put(obj);
  	return 0;
  }
-@@ -1842,8 +1928,12 @@
+@@ -1842,8 +1964,12 @@
  
  	timeout = args->timeout_ns ?
  		  nsecs_to_jiffies(min_t(u64, args->timeout_ns, 5ULL * NSEC_PER_SEC)) :
@@ -190,7 +251,7 @@
  	dma_fence_put(fence);
  	if (ret == 0)
  		return -ETIME;
-@@ -1880,8 +1970,12 @@
+@@ -1880,8 +2006,12 @@
  
  	timeout = args->timeout_ns ?
  		  nsecs_to_jiffies(min_t(u64, args->timeout_ns, 5ULL * NSEC_PER_SEC)) :
@@ -204,7 +265,7 @@
  	dma_fence_put(fence);
  	drm_gem_object_put(obj);
  	if (ret == 0)
-@@ -2110,6 +2204,8 @@
+@@ -2110,6 +2240,8 @@
  	struct drm_gem_dma_object *msaa_color_write = NULL;
  	struct drm_gem_dma_object *msaa_zs_write = NULL;
  	struct vc_kona_fmem fm;
@@ -213,7 +274,7 @@
  	u32 bo_index[2] = { ~0U, ~0U };
  	u32 shader_state_count = 0;
  	u32 bin_tiles_x = 0, bin_tiles_y = 0;
-@@ -2122,6 +2218,7 @@
+@@ -2122,6 +2254,7 @@
  	unsigned int i;
  	int ret = 0;
  
@@ -221,7 +282,7 @@
  	if (args->bin_cl_size > (512 * 1024) ||
  	    args->shader_rec_size > (1024 * 1024) ||
  	    args->uniforms_size > (1024 * 1024) ||
-@@ -2283,7 +2380,9 @@
+@@ -2283,7 +2416,9 @@
  		oversized_exec = (sr_aligned + args->uniforms_size) >
  				 VC_KONA_EXEC_SLOT_SIZE;
  		if (oversized_exec) {
@@ -231,7 +292,7 @@
  			slot_idx = 0;
  			slot = &vc->slots[0];
  			slot_exec_vaddr = vc->exec_vaddr;
-@@ -2292,7 +2391,25 @@
+@@ -2292,7 +2427,25 @@
  			slot_idx = vc->slot_head % VC_KONA_EXEC_SLOTS;
  			vc->slot_head++;
  			slot = &vc->slots[slot_idx];
@@ -258,7 +319,7 @@
  			slot_exec_vaddr = (u8 *)vc->exec_vaddr +
  					  (size_t)slot_idx * VC_KONA_EXEC_SLOT_SIZE;
  			slot_exec_dma = vc->exec_dma +
-@@ -2303,6 +2420,7 @@
+@@ -2303,6 +2456,7 @@
  		uniforms_dma = shader_rec_dma + sr_aligned;
  		sr_pos_dma = shader_rec_dma;
  
@@ -266,7 +327,7 @@
  		vc_fmem_init(&fm, vc->khrn_fmem_buf);
  
  		/* 1. Build validated & relocated Binning Command List (BCL) */
-@@ -2646,10 +2764,15 @@
+@@ -2646,10 +2800,15 @@
  				wmb();
  
  				mutex_lock(&vc->khst_tx_mutex);
@@ -282,7 +343,7 @@
  				if (!kh_ret) {
  					kh_ret = vc_khrn_submit_bin_render_locked(vc,
  										  KHRN_REQ_TASK_BIN,
-@@ -2672,6 +2795,7 @@
+@@ -2672,6 +2831,7 @@
  					if (!kh_ret)
  						vc->khrn_last_render_id = render_id;
  				}
@@ -290,7 +351,7 @@
  				mutex_unlock(&vc->khst_tx_mutex);
  
  				if (kh_ret) {
-@@ -2747,9 +2871,15 @@
+@@ -2747,9 +2907,15 @@
  
  						queue_work(vc->retire_wq, &slot->retire_work);
  						if (oversized_exec)
@@ -307,7 +368,7 @@
  						WRITE_ONCE(vc->finished_seqno, seqno);
  						WRITE_ONCE(vc->finished_render_id, render_id);
  						if (out_sync) {
-@@ -2782,6 +2912,28 @@
+@@ -2782,6 +2948,28 @@
  			dma_fence_put(stub);
  		}
  	}
@@ -336,7 +397,7 @@
  	mutex_unlock(&vc->submit_mutex);
  
  	if (ret)
-@@ -2804,6 +2956,8 @@
+@@ -2804,6 +2992,8 @@
  	kvfree(handles);
  	if (out_sync)
  		drm_syncobj_put(out_sync);
@@ -345,7 +406,7 @@
  	return ret;
  }
  
-@@ -3044,6 +3198,41 @@
+@@ -3044,6 +3234,41 @@
  	}
  }
  
@@ -387,7 +448,7 @@
  static void vc_kona_flush_wfc(struct vc_kona_drm *vc, struct drm_crtc *crtc)
  {
  	struct drm_plane *ordered[VC_KONA_NUM_PLANES] = {};
-@@ -3108,6 +3297,13 @@
+@@ -3108,6 +3333,13 @@
  		if (!khrn_fmt)
  			continue;
  
@@ -401,7 +462,7 @@
  		bo = to_vc_kona_bo(&gem->base);
  
  		/* Ensure any in-flight V3D render into this BO has retired */
-@@ -3136,15 +3332,119 @@
+@@ -3136,15 +3368,119 @@
  
  		{
  			u64 bo_seq = READ_ONCE(bo->seqno);
@@ -528,7 +589,7 @@
  				vc_khrn_umem_acquire(vc, bo->vc_umem_hdl);
  				vc_khrn_task_show(vc, stream_hdl, khrn_fmt,
  						  fb->width, fb->height, fb->pitches[0],
-@@ -3359,6 +3659,22 @@
+@@ -3359,6 +3695,22 @@
  	.atomic_update = vc_kona_plane_atomic_update,
  };
  
@@ -551,7 +612,7 @@
  static const struct drm_plane_funcs vc_kona_plane_funcs = {
  	.update_plane = drm_atomic_helper_update_plane,
  	.disable_plane = drm_atomic_helper_disable_plane,
-@@ -3366,6 +3682,7 @@
+@@ -3366,6 +3718,7 @@
  	.reset = drm_atomic_helper_plane_reset,
  	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
  	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
@@ -559,7 +620,7 @@
  };
  
  static const u32 vc_kona_formats[] = {
-@@ -3376,8 +3693,70 @@
+@@ -3376,8 +3729,70 @@
  	DRM_FORMAT_RGB565,
  };
  
@@ -631,7 +692,21 @@
  	.atomic_check = drm_atomic_helper_check,
  	.atomic_commit = drm_atomic_helper_commit,
  };
-@@ -3500,7 +3879,7 @@
+@@ -3443,6 +3858,13 @@
+ 	if (!vc->retire_wq)
+ 		return -ENOMEM;
+ 
++	vc->put_wq = alloc_ordered_workqueue("vc-kona-put", WQ_HIGHPRI);
++	if (!vc->put_wq) {
++		destroy_workqueue(vc->retire_wq);
++		vc->retire_wq = NULL;
++		return -ENOMEM;
++	}
++
+ 	for (i = 0; i < VC_KONA_EXEC_SLOTS; i++) {
+ 		vc->slots[i].vc = vc;
+ 		INIT_WORK(&vc->slots[i].retire_work, vc_kona_retire_work);
+@@ -3500,7 +3922,7 @@
  					       &vc_kona_plane_funcs,
  					       vc_kona_formats,
  					       ARRAY_SIZE(vc_kona_formats),
@@ -639,6 +714,24 @@
 +					       vc_kona_plane_modifiers, ptype, NULL);
  		if (ret)
  			goto err_vchiq;
+ 
+@@ -3580,6 +4002,8 @@
+ 	}
+ err_wq:
+ 	destroy_workqueue(vc->retire_wq);
++	if (vc->put_wq)
++		destroy_workqueue(vc->put_wq);
+ 	return ret;
+ }
+ 
+@@ -3593,6 +4017,8 @@
+ 	drm_atomic_helper_shutdown(&vc->drm);
+ 	flush_workqueue(vc->retire_wq);
+ 	destroy_workqueue(vc->retire_wq);
++	flush_workqueue(vc->put_wq);
++	destroy_workqueue(vc->put_wq);
+ 
+ 	vc_wfc_shutdown(vc);
  
 --- a/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_core.c
 +++ b/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_core.c

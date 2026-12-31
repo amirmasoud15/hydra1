@@ -735,7 +735,43 @@
  
 --- a/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_core.c
 +++ b/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_core.c
-@@ -3369,6 +3369,7 @@
+@@ -2777,7 +2777,12 @@
+ 		VCHIQ_SERVICE_STATS_INC(service, bulk_stalls);
+ 		do {
+ 			mutex_unlock(&service->bulk_mutex);
+-			if (wait_for_completion_interruptible(&service->bulk_remove_event))
++			long _rc;
++			_rc = wait_for_completion_timeout(&service->bulk_remove_event,
++					msecs_to_jiffies(1000));
++			if (_rc == 0)
++				return -ETIMEDOUT; /* firmware bulk queue stalled */
++			if (_rc < 0)
+ 				return -EAGAIN;
+ 			if (mutex_lock_killable(&service->bulk_mutex))
+ 				return -EAGAIN;
+@@ -2856,10 +2861,17 @@
+ 
+         if (bulk_waiter) {
+                 bulk_waiter->bulk = bulk;
+-                if (wait_for_completion_interruptible(&bulk_waiter->event))
+-                        status = -EAGAIN;
+-                else if (bulk_waiter->actual == VCHIQ_BULK_ACTUAL_ABORTED)
+-                        status = -EINVAL;
++                {
++                        long _wrc = wait_for_completion_timeout(&bulk_waiter->event,
++                                                msecs_to_jiffies(1000));
++
++                        if (_wrc == 0)
++                                status = -ETIMEDOUT; /* firmware stopped consuming bulks */
++                        else if (_wrc < 0)
++                                status = -EAGAIN;
++                        else if (bulk_waiter->actual == VCHIQ_BULK_ACTUAL_ABORTED)
++                                status = -EINVAL;
++                }
+         }
+ 
+ 	return status;
+@@ -3369,6 +3381,7 @@
  			       unsigned int size)
  {
  	int status;
@@ -743,7 +779,7 @@
  
  	while (1) {
  		status = vchiq_queue_message(instance, handle, memcpy_copy_callback,
-@@ -3382,6 +3383,11 @@
+@@ -3382,6 +3395,11 @@
  		if (status != -EAGAIN)
  			break;
  
@@ -771,7 +807,7 @@
  
 +		/* Kona firmware may stall vchiq queues indefinitely;
 +		 * bound the retry so callers never sleep here forever. */
-+		if (++tries > 3000)
++		if (++tries > 10)
 +			return -ETIMEDOUT;
 +
  		msleep(1);
@@ -791,9 +827,20 @@
  
 +		/* Kona firmware may stall vchiq queues indefinitely;
 +		 * bound the retry so callers never sleep here forever. */
-+		if (++tries > 3000)
++		if (++tries > 10)
 +			return -ETIMEDOUT;
 +
  		msleep(1);
  	}
  
+--- a/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_cfg.h
++++ b/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_cfg.h
+@@ -28,7 +28,7 @@
+ #define VCHIQ_MAX_SLOTS_PER_SIDE 64
+ 
+ #define VCHIQ_NUM_CURRENT_BULKS        32
+-#define VCHIQ_NUM_SERVICE_BULKS        4
++#define VCHIQ_NUM_SERVICE_BULKS        16
+ 
+ #ifndef VCHIQ_ENABLE_DEBUG
+ #define VCHIQ_ENABLE_DEBUG             1

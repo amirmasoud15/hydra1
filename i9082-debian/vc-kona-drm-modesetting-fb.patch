@@ -406,7 +406,7 @@
  	return ret;
  }
  
-@@ -3044,6 +3234,41 @@
+@@ -3044,6 +3234,71 @@
  	}
  }
  
@@ -420,27 +420,57 @@
 +static void vc_kona_detile_copy(void *dst, const void *src, size_t src_size,
 +				u32 width, u32 height, u32 cpp)
 +{
-+	const u32 tile = 64;
-+	u32 tile_cols = DIV_ROUND_UP(width, tile);
-+	size_t tile_bytes = (size_t)tile * tile * cpp;
-+	u32 tx, ty, r;
++	/*
++	 * Broadcom VC4 "T" format (DRM_FORMAT_MOD_BROADCOM_VC4_T_TILED),
++	 * 32bpp geometry per drm_fourcc.h:
++	 *  - 64B utiles: 4x4 px raster grid
++	 *  - 1k subtiles: 4x4 raster grid of utiles (16x16 px)
++	 *  - 4k tiles: 2x2 grid of subtiles (32x32 px); even tile rows
++	 *    store (BL, TL, TR, BR), odd rows (TR, BR, BL, TL)
++	 *  - tile rows serpentine: even L-to-R, odd R-to-L
++	 */
++	u32 tile_cols = DIV_ROUND_UP(width, 32);
++	size_t tile_bytes = (size_t)32 * 32 * cpp;
++	u32 x, y;
 +
-+	for (ty = 0; ty < height; ty += tile) {
-+		for (tx = 0; tx < width; tx += tile) {
-+			u32 tile_idx = (ty / tile) * tile_cols + (tx / tile);
-+			size_t tile_base = (size_t)tile_idx * tile_bytes;
-+			u32 rows = min(tile, height - ty);
-+			u32 cols = min(tile, width - tx) * cpp;
++	if (cpp != 4) {
++		/* Only 32bpp scanout uses T_TILED here. */
++		size_t n = (size_t)width * height * cpp;
 +
-+			for (r = 0; r < rows; r++) {
-+				size_t off = tile_base + (size_t)r * tile * cpp;
++		if (n > src_size)
++			n = src_size;
++		memcpy(dst, src, n);
++		return;
++	}
 +
-+				if (off + cols > src_size)
-+					break;
++	for (y = 0; y < height; y++) {
++		u32 ty = y >> 5;
++		u32 sy = (y >> 4) & 1;
++		u32 uy = (y >> 2) & 3;
++		u32 py = y & 3;
++
++		for (x = 0; x < width; x++) {
++			u32 tx = x >> 5;
++			u32 ti = (ty & 1) ? (tile_cols - 1 - tx) : tx;
++			u32 sx = (x >> 4) & 1;
++			u32 ux = (x >> 2) & 3;
++			u32 px = x & 3;
++			u32 sp;
++			size_t off;
++
++			if (!(ty & 1))
++				sp = !sx && sy ? 0 : !sx ? 1 : !sy ? 2 : 3;
++			else
++				sp = sx && !sy ? 0 : sx ? 1 : sy ? 2 : 3;
++
++			off = (((size_t)ty * tile_cols + ti) * tile_bytes) +
++				(((size_t)sp * 16 + (uy * 4 + ux)) * 16 +
++				 (py * 4 + px)) * cpp;
++
++			if (off + cpp <= src_size)
 +				memcpy((u8 *)dst +
-+				       ((size_t)(ty + r) * width + tx) * cpp,
-+				       (const u8 *)src + off, cols);
-+			}
++					((size_t)y * width + x) * cpp,
++					(const u8 *)src + off, cpp);
 +		}
 +	}
 +}
@@ -448,7 +478,7 @@
  static void vc_kona_flush_wfc(struct vc_kona_drm *vc, struct drm_crtc *crtc)
  {
  	struct drm_plane *ordered[VC_KONA_NUM_PLANES] = {};
-@@ -3079,6 +3304,15 @@
+@@ -3079,6 +3334,15 @@
  
  	mutex_lock(&vc->wfc_mutex);
  	scene.commit_count = ++vc->wfc_commit_count;
@@ -464,7 +494,7 @@
  
  	for (z = 0; z < VC_KONA_NUM_PLANES; z++) {
  		struct drm_plane_state *ps;
-@@ -3101,12 +3335,27 @@
+@@ -3101,12 +3365,27 @@
  		ps = plane->state;
  		fb = ps->fb;
  		gem = drm_fb_dma_get_gem_obj(fb, 0);
@@ -494,7 +524,7 @@
  
  		bo = to_vc_kona_bo(&gem->base);
  
-@@ -3124,27 +3373,145 @@
+@@ -3124,27 +3403,145 @@
  		if (!bo->vc_umem_hdl) {
  			bo->vc_umem_hdl = vc_khrn_umem_wrap(vc, (u32)gem->dma_addr,
  							    (u32)gem->base.size);
@@ -649,7 +679,7 @@
  				vc_khrn_umem_acquire(vc, bo->vc_umem_hdl);
  				vc_khrn_task_show(vc, stream_hdl, khrn_fmt,
  						  fb->width, fb->height, fb->pitches[0],
-@@ -3306,6 +3673,9 @@
+@@ -3306,6 +3703,9 @@
  
  	if (crtc->state->event) {
  		spin_lock_irq(&crtc->dev->event_lock);
@@ -659,7 +689,7 @@
  		drm_crtc_send_vblank_event(crtc, crtc->state->event);
  		crtc->state->event = NULL;
  		spin_unlock_irq(&crtc->dev->event_lock);
-@@ -3359,6 +3729,22 @@
+@@ -3359,6 +3759,22 @@
  	.atomic_update = vc_kona_plane_atomic_update,
  };
  
@@ -682,7 +712,7 @@
  static const struct drm_plane_funcs vc_kona_plane_funcs = {
  	.update_plane = drm_atomic_helper_update_plane,
  	.disable_plane = drm_atomic_helper_disable_plane,
-@@ -3366,6 +3752,7 @@
+@@ -3366,6 +3782,7 @@
  	.reset = drm_atomic_helper_plane_reset,
  	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
  	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
@@ -690,7 +720,7 @@
  };
  
  static const u32 vc_kona_formats[] = {
-@@ -3376,8 +3763,70 @@
+@@ -3376,8 +3793,70 @@
  	DRM_FORMAT_RGB565,
  };
  
@@ -762,7 +792,7 @@
  	.atomic_check = drm_atomic_helper_check,
  	.atomic_commit = drm_atomic_helper_commit,
  };
-@@ -3443,6 +3892,13 @@
+@@ -3443,6 +3922,13 @@
  	if (!vc->retire_wq)
  		return -ENOMEM;
  
@@ -776,7 +806,7 @@
  	for (i = 0; i < VC_KONA_EXEC_SLOTS; i++) {
  		vc->slots[i].vc = vc;
  		INIT_WORK(&vc->slots[i].retire_work, vc_kona_retire_work);
-@@ -3500,7 +3956,7 @@
+@@ -3500,7 +3986,7 @@
  					       &vc_kona_plane_funcs,
  					       vc_kona_formats,
  					       ARRAY_SIZE(vc_kona_formats),
@@ -785,7 +815,7 @@
  		if (ret)
  			goto err_vchiq;
  
-@@ -3580,6 +4036,8 @@
+@@ -3580,6 +4066,8 @@
  	}
  err_wq:
  	destroy_workqueue(vc->retire_wq);
@@ -794,7 +824,7 @@
  	return ret;
  }
  
-@@ -3593,6 +4051,8 @@
+@@ -3593,6 +4081,8 @@
  	drm_atomic_helper_shutdown(&vc->drm);
  	flush_workqueue(vc->retire_wq);
  	destroy_workqueue(vc->retire_wq);

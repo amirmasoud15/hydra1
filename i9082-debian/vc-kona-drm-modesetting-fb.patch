@@ -720,27 +720,36 @@
  				vc_khrn_umem_acquire(vc, bo->vc_umem_hdl);
  				vc_khrn_task_show(vc, stream_hdl, khrn_fmt,
  						  fb->width, fb->height, fb->pitches[0],
-@@ -3306,7 +3728,18 @@
+@@ -3306,7 +3728,27 @@
  
  	if (crtc->state->event) {
  		spin_lock_irq(&crtc->dev->event_lock);
 -		drm_crtc_send_vblank_event(crtc, crtc->state->event);
 +		/*
-+		 * Arm the event for the NEXT vblank instead of sending it
-+		 * immediately with the current sequence. Sending with a
-+		 * sequence below the Present target MSC stalls subsequent
-+		 * flips in the modesetting Present queue (static/photo-like
-+		 * screen, laggy VNC). The vblank hrtimer (60Hz) delivers
-+		 * armed events via drm_crtc_handle_vblank().
++		 * Arm the event for the NEXT vblank when the vblank timer
++		 * is running: sending immediately with a sequence below
++		 * the Present target MSC stalls later flips in the
++		 * modesetting Present queue (static/photo-like screen,
++		 * laggy VNC). The hrtimer (60Hz) then delivers armed
++		 * events via drm_crtc_handle_vblank() with correct seq.
++		 *
++		 * If the timer is off (before first enable / after VT
++		 * suspend), an armed event would never be delivered and
++		 * Xorg's VT-enter modeset waits forever (r17 hung VT
++		 * switches). Send immediately in that case.
 +		 */
 +		dev_info_ratelimited(crtc->dev->dev,
-+			"atomic_flush vblank event armed seq=%llu\n",
-+			(unsigned long long)drm_crtc_vblank_count(crtc));
-+		drm_crtc_arm_vblank_event(crtc, crtc->state->event);
++			"atomic_flush vblank event seq=%llu armed=%d\n",
++			(unsigned long long)drm_crtc_vblank_count(crtc),
++			READ_ONCE(vc->vblank_enabled));
++		if (READ_ONCE(vc->vblank_enabled))
++			drm_crtc_arm_vblank_event(crtc, crtc->state->event);
++		else
++			drm_crtc_send_vblank_event(crtc, crtc->state->event);
  		crtc->state->event = NULL;
  		spin_unlock_irq(&crtc->dev->event_lock);
  	}
-@@ -3359,6 +3792,22 @@
+@@ -3359,6 +3801,22 @@
  	.atomic_update = vc_kona_plane_atomic_update,
  };
  
@@ -763,7 +772,7 @@
  static const struct drm_plane_funcs vc_kona_plane_funcs = {
  	.update_plane = drm_atomic_helper_update_plane,
  	.disable_plane = drm_atomic_helper_disable_plane,
-@@ -3366,6 +3815,7 @@
+@@ -3366,6 +3824,7 @@
  	.reset = drm_atomic_helper_plane_reset,
  	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
  	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
@@ -771,7 +780,7 @@
  };
  
  static const u32 vc_kona_formats[] = {
-@@ -3376,8 +3826,70 @@
+@@ -3376,8 +3835,70 @@
  	DRM_FORMAT_RGB565,
  };
  
@@ -843,7 +852,7 @@
  	.atomic_check = drm_atomic_helper_check,
  	.atomic_commit = drm_atomic_helper_commit,
  };
-@@ -3443,6 +3955,13 @@
+@@ -3443,6 +3964,13 @@
  	if (!vc->retire_wq)
  		return -ENOMEM;
  
@@ -857,7 +866,7 @@
  	for (i = 0; i < VC_KONA_EXEC_SLOTS; i++) {
  		vc->slots[i].vc = vc;
  		INIT_WORK(&vc->slots[i].retire_work, vc_kona_retire_work);
-@@ -3500,7 +4019,7 @@
+@@ -3500,7 +4028,7 @@
  					       &vc_kona_plane_funcs,
  					       vc_kona_formats,
  					       ARRAY_SIZE(vc_kona_formats),
@@ -866,7 +875,7 @@
  		if (ret)
  			goto err_vchiq;
  
-@@ -3580,6 +4099,8 @@
+@@ -3580,6 +4108,8 @@
  	}
  err_wq:
  	destroy_workqueue(vc->retire_wq);
@@ -875,7 +884,7 @@
  	return ret;
  }
  
-@@ -3593,6 +4114,8 @@
+@@ -3593,6 +4123,8 @@
  	drm_atomic_helper_shutdown(&vc->drm);
  	flush_workqueue(vc->retire_wq);
  	destroy_workqueue(vc->retire_wq);

@@ -49,20 +49,11 @@ if ! pgrep -x x11vnc >/dev/null 2>&1; then
   sleep 1
 fi
 
-# Force a full repaint ONLY right after dex itself started Xorg: the
-# first present can be a mostly black partial frame, and Xorg will not
-# repaint an idle desktop. A VT cycle (away and back) makes Xorg/modeset
-# repaint everything. Never cycle when reusing an already-running Xorg:
-# that can strand the screen on the tty2 login prompt.
-if [ "$STARTED_X" = 1 ]; then
-python3 -c "
-import os, fcntl, time
-fd = os.open('/dev/tty1', os.O_RDWR)
-fcntl.ioctl(fd, 0x5606, 2); fcntl.ioctl(fd, 0x5607, 2); time.sleep(1)
-fcntl.ioctl(fd, 0x5606, 1); fcntl.ioctl(fd, 0x5607, 1)
-" 2>/dev/null || true
-sleep 3
-fi
+# NOTE: no VT cycle here anymore. It was a workaround for stalled
+# Present flips on old kernels; with the r18 kernel (vblank events armed
+# for the next vblank), LXDE's first paint flips on its own. Cycling VT
+# from an SSH-launched Xorg also strands it in VT-enter (logind denies
+# the remote session), leaving a black/login screen.
 
 IP=$(hostname -I | awk '{print $1}')
 echo "DEX is UP!"

@@ -67,7 +67,7 @@
  };
  
  static inline struct vc_kona_drm *to_vc_kona(struct drm_device *drm)
-@@ -1513,6 +1545,32 @@
+@@ -1513,20 +1545,55 @@
  	return &f->base;
  }
  
@@ -100,30 +100,13 @@
  static void vc_kona_retire_work(struct work_struct *work)
  {
  	struct vc_kona_job_slot *slot =
-@@ -1521,8 +1579,35 @@
+ 		container_of(work, struct vc_kona_job_slot, retire_work);
+ 	struct vc_kona_drm *vc = slot->vc;
++	struct dma_fence *fence = NULL;
++	unsigned long flags;
  	int kh_ret;
  	u32 i;
  
-+	/* r9: signal the fence before khrn_wait so Mesa fence waits do not pace on
-+	 * firmware job completion; BO refs are still released only after the wait. */
-+	/*
-+	 * Signal fence BEFORE releasing BO references so any final BO free
-+	 * waiting on bo->last_fence returns immediately without deadlocking.
-+	 */
-+	{
-+		struct dma_fence *fence;
-+		unsigned long flags;
-+
-+		spin_lock_irqsave(&vc->fence_lock, flags);
-+		fence = slot->fence;
-+		slot->fence = NULL;
-+		spin_unlock_irqrestore(&vc->fence_lock, flags);
-+
-+		if (fence) {
-+			dma_fence_signal(fence);
-+			dma_fence_put(fence);
-+		}
-+	}
  	if (slot->render_id && vc->khrn_v3d_enabled) {
 +		{ ktime_t _t0 = ktime_get();
  		kh_ret = vc_khrn_wait(vc, slot->render_id);
@@ -135,19 +118,34 @@
 +				(long long)n, (long long)((u32)atomic64_read(&vc->tm_retire_us) / (u32)n)); }
  		if (kh_ret) {
  			dev_err_ratelimited(vc->drm.dev,
- 					    "V3D KHST wait failed (%d, seq=%llu, id=%llu)\n",
-@@ -1543,32 +1628,22 @@
- 	if (slot->render_id > READ_ONCE(vc->finished_render_id))
+-					    "V3D KHST wait failed (%d, seq=%llu, id=%llu)\n",
+-					    kh_ret, slot->seqno, slot->render_id);
++				"V3D KHST wait failed (%d, seq=%llu, id=%llu)\n",
++				kh_ret, slot->seqno, slot->render_id);
+ 			if (++vc->khrn_timeouts >= 8) {
+ 				dev_err(vc->drm.dev,
+ 					"Disabling V3D KHST offload after %u timeouts\n",
+@@ -1544,31 +1611,38 @@
  		WRITE_ONCE(vc->finished_render_id, slot->render_id);
  
--	/*
+ 	/*
 -	 * Signal fence BEFORE releasing BO references so any final BO free
 -	 * waiting on bo->last_fence returns immediately without deadlocking.
--	 */
++	 * Signal the fence only now that the GPU job has really finished
++	 * (khrn_wait returned). r9 signalled before the wait, which let
++	 * detile/flip/readback copy the BO while V3D was still rendering
++	 * into it (stale, photo-like frames). All waits on this path are
++	 * bounded now (vchiq bulk 1s, khrn 2s, BO puts deferred to put_wq),
++	 * so signalling here cannot deadlock.
+ 	 */
 -	{
 -		struct dma_fence *fence;
 -		unsigned long flags;
--
++	spin_lock_irqsave(&vc->fence_lock, flags);
++	fence = slot->fence;
++	slot->fence = NULL;
++	spin_unlock_irqrestore(&vc->fence_lock, flags);
+ 
 -		spin_lock_irqsave(&vc->fence_lock, flags);
 -		fence = slot->fence;
 -		slot->fence = NULL;
@@ -158,7 +156,10 @@
 -			dma_fence_signal(fence);
 -			dma_fence_put(fence);
 -		}
--	}
++	if (fence) {
++		dma_fence_signal(fence);
++		dma_fence_put(fence);
+ 	}
  
  	if (slot->bos) {
 -		for (i = 0; i < slot->bo_count; i++) {
@@ -182,7 +183,7 @@
  		slot->bos = NULL;
  		slot->bo_count = 0;
  	}
-@@ -1790,7 +1865,54 @@
+@@ -1790,7 +1864,54 @@
  	if (!obj)
  		return -ENOENT;
  
@@ -237,7 +238,7 @@
  	drm_gem_object_put(obj);
  	return 0;
  }
-@@ -1842,8 +1964,12 @@
+@@ -1842,8 +1963,12 @@
  
  	timeout = args->timeout_ns ?
  		  nsecs_to_jiffies(min_t(u64, args->timeout_ns, 5ULL * NSEC_PER_SEC)) :
@@ -251,7 +252,7 @@
  	dma_fence_put(fence);
  	if (ret == 0)
  		return -ETIME;
-@@ -1880,8 +2006,12 @@
+@@ -1880,8 +2005,12 @@
  
  	timeout = args->timeout_ns ?
  		  nsecs_to_jiffies(min_t(u64, args->timeout_ns, 5ULL * NSEC_PER_SEC)) :
@@ -265,7 +266,7 @@
  	dma_fence_put(fence);
  	drm_gem_object_put(obj);
  	if (ret == 0)
-@@ -2110,6 +2240,8 @@
+@@ -2110,6 +2239,8 @@
  	struct drm_gem_dma_object *msaa_color_write = NULL;
  	struct drm_gem_dma_object *msaa_zs_write = NULL;
  	struct vc_kona_fmem fm;
@@ -274,7 +275,7 @@
  	u32 bo_index[2] = { ~0U, ~0U };
  	u32 shader_state_count = 0;
  	u32 bin_tiles_x = 0, bin_tiles_y = 0;
-@@ -2122,6 +2254,7 @@
+@@ -2122,6 +2253,7 @@
  	unsigned int i;
  	int ret = 0;
  
@@ -282,7 +283,7 @@
  	if (args->bin_cl_size > (512 * 1024) ||
  	    args->shader_rec_size > (1024 * 1024) ||
  	    args->uniforms_size > (1024 * 1024) ||
-@@ -2283,7 +2416,9 @@
+@@ -2283,7 +2415,9 @@
  		oversized_exec = (sr_aligned + args->uniforms_size) >
  				 VC_KONA_EXEC_SLOT_SIZE;
  		if (oversized_exec) {
@@ -292,7 +293,7 @@
  			slot_idx = 0;
  			slot = &vc->slots[0];
  			slot_exec_vaddr = vc->exec_vaddr;
-@@ -2292,7 +2427,25 @@
+@@ -2292,7 +2426,25 @@
  			slot_idx = vc->slot_head % VC_KONA_EXEC_SLOTS;
  			vc->slot_head++;
  			slot = &vc->slots[slot_idx];
@@ -319,7 +320,7 @@
  			slot_exec_vaddr = (u8 *)vc->exec_vaddr +
  					  (size_t)slot_idx * VC_KONA_EXEC_SLOT_SIZE;
  			slot_exec_dma = vc->exec_dma +
-@@ -2303,6 +2456,7 @@
+@@ -2303,6 +2455,7 @@
  		uniforms_dma = shader_rec_dma + sr_aligned;
  		sr_pos_dma = shader_rec_dma;
  
@@ -327,7 +328,7 @@
  		vc_fmem_init(&fm, vc->khrn_fmem_buf);
  
  		/* 1. Build validated & relocated Binning Command List (BCL) */
-@@ -2646,10 +2800,15 @@
+@@ -2646,10 +2799,15 @@
  				wmb();
  
  				mutex_lock(&vc->khst_tx_mutex);
@@ -343,7 +344,7 @@
  				if (!kh_ret) {
  					kh_ret = vc_khrn_submit_bin_render_locked(vc,
  										  KHRN_REQ_TASK_BIN,
-@@ -2672,6 +2831,7 @@
+@@ -2672,6 +2830,7 @@
  					if (!kh_ret)
  						vc->khrn_last_render_id = render_id;
  				}
@@ -351,7 +352,7 @@
  				mutex_unlock(&vc->khst_tx_mutex);
  
  				if (kh_ret) {
-@@ -2747,9 +2907,15 @@
+@@ -2747,9 +2906,15 @@
  
  						queue_work(vc->retire_wq, &slot->retire_work);
  						if (oversized_exec)
@@ -368,7 +369,7 @@
  						WRITE_ONCE(vc->finished_seqno, seqno);
  						WRITE_ONCE(vc->finished_render_id, render_id);
  						if (out_sync) {
-@@ -2782,6 +2948,28 @@
+@@ -2782,6 +2947,28 @@
  			dma_fence_put(stub);
  		}
  	}
@@ -397,7 +398,7 @@
  	mutex_unlock(&vc->submit_mutex);
  
  	if (ret)
-@@ -2804,6 +2992,8 @@
+@@ -2804,6 +2991,8 @@
  	kvfree(handles);
  	if (out_sync)
  		drm_syncobj_put(out_sync);
@@ -406,7 +407,7 @@
  	return ret;
  }
  
-@@ -3044,6 +3234,78 @@
+@@ -3044,6 +3233,78 @@
  	}
  }
  
@@ -485,7 +486,7 @@
  static void vc_kona_flush_wfc(struct vc_kona_drm *vc, struct drm_crtc *crtc)
  {
  	struct drm_plane *ordered[VC_KONA_NUM_PLANES] = {};
-@@ -3079,6 +3341,15 @@
+@@ -3079,6 +3340,15 @@
  
  	mutex_lock(&vc->wfc_mutex);
  	scene.commit_count = ++vc->wfc_commit_count;
@@ -501,7 +502,7 @@
  
  	for (z = 0; z < VC_KONA_NUM_PLANES; z++) {
  		struct drm_plane_state *ps;
-@@ -3101,12 +3372,27 @@
+@@ -3101,12 +3371,27 @@
  		ps = plane->state;
  		fb = ps->fb;
  		gem = drm_fb_dma_get_gem_obj(fb, 0);
@@ -531,7 +532,35 @@
  
  		bo = to_vc_kona_bo(&gem->base);
  
-@@ -3124,27 +3410,145 @@
+@@ -3117,34 +3402,172 @@
+ 		if (bo_fence) {
+ 			if (!dma_fence_is_signaled(bo_fence))
+ 				dma_fence_wait_timeout(bo_fence, false,
+-						       msecs_to_jiffies(200));
++						       msecs_to_jiffies(3000));
+ 			dma_fence_put(bo_fence);
+ 		}
+ 
++		/* Belt and braces: also wait for true GPU completion via
++		 * finished_seqno before reading the BO on the CPU.
++		 */
++		{
++			u64 want = READ_ONCE(bo->seqno);
++			int tries = 0;
++
++			while (want && READ_ONCE(vc->finished_seqno) < want &&
++				       tries < 3000) {
++				msleep(1);
++				tries++;
++			}
++			if (want && READ_ONCE(vc->finished_seqno) < want)
++				dev_warn_ratelimited(vc->drm.dev,
++					"flush_wfc: retire wait timeout seq=%llu finished=%llu after %dms\n",
++					(unsigned long long)want,
++					(unsigned long long)READ_ONCE(vc->finished_seqno),
++					tries);
++		}
++
  		if (!bo->vc_umem_hdl) {
  			bo->vc_umem_hdl = vc_khrn_umem_wrap(vc, (u32)gem->dma_addr,
  							    (u32)gem->base.size);
@@ -686,7 +715,7 @@
  				vc_khrn_umem_acquire(vc, bo->vc_umem_hdl);
  				vc_khrn_task_show(vc, stream_hdl, khrn_fmt,
  						  fb->width, fb->height, fb->pitches[0],
-@@ -3306,6 +3710,9 @@
+@@ -3306,6 +3729,9 @@
  
  	if (crtc->state->event) {
  		spin_lock_irq(&crtc->dev->event_lock);
@@ -696,7 +725,7 @@
  		drm_crtc_send_vblank_event(crtc, crtc->state->event);
  		crtc->state->event = NULL;
  		spin_unlock_irq(&crtc->dev->event_lock);
-@@ -3359,6 +3766,22 @@
+@@ -3359,6 +3785,22 @@
  	.atomic_update = vc_kona_plane_atomic_update,
  };
  
@@ -719,7 +748,7 @@
  static const struct drm_plane_funcs vc_kona_plane_funcs = {
  	.update_plane = drm_atomic_helper_update_plane,
  	.disable_plane = drm_atomic_helper_disable_plane,
-@@ -3366,6 +3789,7 @@
+@@ -3366,6 +3808,7 @@
  	.reset = drm_atomic_helper_plane_reset,
  	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
  	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
@@ -727,7 +756,7 @@
  };
  
  static const u32 vc_kona_formats[] = {
-@@ -3376,8 +3800,70 @@
+@@ -3376,8 +3819,70 @@
  	DRM_FORMAT_RGB565,
  };
  
@@ -799,7 +828,7 @@
  	.atomic_check = drm_atomic_helper_check,
  	.atomic_commit = drm_atomic_helper_commit,
  };
-@@ -3443,6 +3929,13 @@
+@@ -3443,6 +3948,13 @@
  	if (!vc->retire_wq)
  		return -ENOMEM;
  
@@ -813,7 +842,7 @@
  	for (i = 0; i < VC_KONA_EXEC_SLOTS; i++) {
  		vc->slots[i].vc = vc;
  		INIT_WORK(&vc->slots[i].retire_work, vc_kona_retire_work);
-@@ -3500,7 +3993,7 @@
+@@ -3500,7 +4012,7 @@
  					       &vc_kona_plane_funcs,
  					       vc_kona_formats,
  					       ARRAY_SIZE(vc_kona_formats),
@@ -822,7 +851,7 @@
  		if (ret)
  			goto err_vchiq;
  
-@@ -3580,6 +4073,8 @@
+@@ -3580,6 +4092,8 @@
  	}
  err_wq:
  	destroy_workqueue(vc->retire_wq);
@@ -831,7 +860,7 @@
  	return ret;
  }
  
-@@ -3593,6 +4088,8 @@
+@@ -3593,6 +4107,8 @@
  	drm_atomic_helper_shutdown(&vc->drm);
  	flush_workqueue(vc->retire_wq);
  	destroy_workqueue(vc->retire_wq);

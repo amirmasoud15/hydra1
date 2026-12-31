@@ -111,7 +111,43 @@
  	ret = dma_fence_wait_timeout(fence, true, timeout);
  	dma_fence_put(fence);
  	drm_gem_object_put(obj);
-@@ -3044,6 +3108,41 @@
+@@ -2292,7 +2356,21 @@
+ 			slot_idx = vc->slot_head % VC_KONA_EXEC_SLOTS;
+ 			vc->slot_head++;
+ 			slot = &vc->slots[slot_idx];
+-			wait_for_completion(&slot->retired);
++			if (!wait_for_completion_timeout(&slot->retired,
++					msecs_to_jiffies(3000))) {
++				dev_warn_ratelimited(drm->dev,
++					"submit slot %u retire timeout (seq=%llu), dropping job\n",
++					slot_idx, (unsigned long long)seqno);
++				WRITE_ONCE(vc->finished_seqno, seqno);
++				if (out_sync) {
++					struct dma_fence *stub = dma_fence_get_stub();
++					drm_syncobj_replace_fence(out_sync, stub);
++					dma_fence_put(stub);
++				}
++				mutex_unlock(&vc->submit_mutex);
++				ret = -ETIMEDOUT;
++				goto out_free;
++			}
+ 			slot_exec_vaddr = (u8 *)vc->exec_vaddr +
+ 					  (size_t)slot_idx * VC_KONA_EXEC_SLOT_SIZE;
+ 			slot_exec_dma = vc->exec_dma +
+@@ -2747,7 +2825,11 @@
+ 
+ 						queue_work(vc->retire_wq, &slot->retire_work);
+ 						if (oversized_exec)
+-							wait_for_completion(&slot->retired);
++							if (!wait_for_completion_timeout(&slot->retired,
++								msecs_to_jiffies(3000)))
++								dev_warn_ratelimited(drm->dev,
++									"submit oversized retire timeout (seq=%llu)\n",
++									(unsigned long long)seqno);
+ 					} else {
+ 						vc_khrn_wait(vc, render_id);
+ 						WRITE_ONCE(vc->finished_seqno, seqno);
+@@ -3044,6 +3126,41 @@
  	}
  }
  
@@ -153,7 +189,7 @@
  static void vc_kona_flush_wfc(struct vc_kona_drm *vc, struct drm_crtc *crtc)
  {
  	struct drm_plane *ordered[VC_KONA_NUM_PLANES] = {};
-@@ -3108,6 +3207,13 @@
+@@ -3108,6 +3225,13 @@
  		if (!khrn_fmt)
  			continue;
  
@@ -167,7 +203,7 @@
  		bo = to_vc_kona_bo(&gem->base);
  
  		/* Ensure any in-flight V3D render into this BO has retired */
-@@ -3136,15 +3242,119 @@
+@@ -3136,15 +3260,119 @@
  
  		{
  			u64 bo_seq = READ_ONCE(bo->seqno);
@@ -294,7 +330,7 @@
  				vc_khrn_umem_acquire(vc, bo->vc_umem_hdl);
  				vc_khrn_task_show(vc, stream_hdl, khrn_fmt,
  						  fb->width, fb->height, fb->pitches[0],
-@@ -3359,6 +3569,22 @@
+@@ -3359,6 +3587,22 @@
  	.atomic_update = vc_kona_plane_atomic_update,
  };
  
@@ -317,7 +353,7 @@
  static const struct drm_plane_funcs vc_kona_plane_funcs = {
  	.update_plane = drm_atomic_helper_update_plane,
  	.disable_plane = drm_atomic_helper_disable_plane,
-@@ -3366,6 +3592,7 @@
+@@ -3366,6 +3610,7 @@
  	.reset = drm_atomic_helper_plane_reset,
  	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
  	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
@@ -325,7 +361,7 @@
  };
  
  static const u32 vc_kona_formats[] = {
-@@ -3376,8 +3603,70 @@
+@@ -3376,8 +3621,70 @@
  	DRM_FORMAT_RGB565,
  };
  
@@ -397,7 +433,7 @@
  	.atomic_check = drm_atomic_helper_check,
  	.atomic_commit = drm_atomic_helper_commit,
  };
-@@ -3500,7 +3789,7 @@
+@@ -3500,7 +3807,7 @@
  					       &vc_kona_plane_funcs,
  					       vc_kona_formats,
  					       ARRAY_SIZE(vc_kona_formats),
@@ -405,4 +441,68 @@
 +					       vc_kona_plane_modifiers, ptype, NULL);
  		if (ret)
  			goto err_vchiq;
+ 
+--- a/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_core.c
++++ b/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_core.c
+@@ -3369,6 +3369,7 @@
+ 			       unsigned int size)
+ {
+ 	int status;
++	int tries = 0;
+ 
+ 	while (1) {
+ 		status = vchiq_queue_message(instance, handle, memcpy_copy_callback,
+@@ -3382,6 +3383,11 @@
+ 		if (status != -EAGAIN)
+ 			break;
+ 
++		/* Kona firmware may stall vchiq queues indefinitely;
++		 * bound the retry so callers never sleep here forever. */
++		if (++tries > 3000)
++			return -ETIMEDOUT;
++
+ 		msleep(1);
+ 	}
+ 
+--- a/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_arm.c
++++ b/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_arm.c
+@@ -1182,6 +1182,7 @@
+ 		    unsigned int size, void *userdata, enum vchiq_bulk_mode mode)
+ {
+ 	int ret;
++	int tries = 0;
+ 
+ 	while (1) {
+ 		switch (mode) {
+@@ -1208,6 +1209,11 @@
+ 		if (ret != -EAGAIN)
+ 			break;
+ 
++		/* Kona firmware may stall vchiq queues indefinitely;
++		 * bound the retry so callers never sleep here forever. */
++		if (++tries > 3000)
++			return -ETIMEDOUT;
++
+ 		msleep(1);
+ 	}
+ 
+@@ -1220,6 +1226,7 @@
+ 		       enum vchiq_bulk_mode mode)
+ {
+ 	int ret;
++	int tries = 0;
+ 
+ 	while (1) {
+ 		switch (mode) {
+@@ -1246,6 +1253,11 @@
+ 		if (ret != -EAGAIN)
+ 			break;
+ 
++		/* Kona firmware may stall vchiq queues indefinitely;
++		 * bound the retry so callers never sleep here forever. */
++		if (++tries > 3000)
++			return -ETIMEDOUT;
++
+ 		msleep(1);
+ 	}
  

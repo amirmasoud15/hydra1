@@ -406,7 +406,7 @@
  	return ret;
  }
  
-@@ -3044,6 +3234,71 @@
+@@ -3044,6 +3234,78 @@
  	}
  }
  
@@ -425,8 +425,8 @@
 +	 * 32bpp geometry per drm_fourcc.h:
 +	 *  - 64B utiles: 4x4 px raster grid
 +	 *  - 1k subtiles: 4x4 raster grid of utiles (16x16 px)
-+	 *  - 4k tiles: 2x2 grid of subtiles (32x32 px); even tile rows
-+	 *    store (BL, TL, TR, BR), odd rows (TR, BR, BL, TL)
++	 *  - 4k tiles: 2x2 grid of subtiles (32x32 px), order per
++	 *    Mesa vc4_tiling.c stile maps (see below)
 +	 *  - tile rows serpentine: even L-to-R, odd R-to-L
 +	 */
 +	u32 tile_cols = DIV_ROUND_UP(width, 32);
@@ -458,10 +458,17 @@
 +			u32 sp;
 +			size_t off;
 +
-+			if (!(ty & 1))
-+				sp = !sx && sy ? 0 : !sx ? 1 : !sy ? 2 : 3;
-+			else
-+				sp = sx && !sy ? 0 : sx ? 1 : sy ? 2 : 3;
++			/* Subtile order per Mesa vc4_tiling.c t_utile_address():
++			 * stile_index = (stile_y << 1) | stile_x.
++			 */
++			{
++				static const u32 even_stile_map[4] = {0, 3, 1, 2};
++				static const u32 odd_stile_map[4] = {2, 1, 3, 0};
++				u32 stile_index = (sy << 1) | sx;
++
++				sp = (ty & 1) ? odd_stile_map[stile_index] :
++					even_stile_map[stile_index];
++			}
 +
 +			off = (((size_t)ty * tile_cols + ti) * tile_bytes) +
 +				(((size_t)sp * 16 + (uy * 4 + ux)) * 16 +
@@ -478,7 +485,7 @@
  static void vc_kona_flush_wfc(struct vc_kona_drm *vc, struct drm_crtc *crtc)
  {
  	struct drm_plane *ordered[VC_KONA_NUM_PLANES] = {};
-@@ -3079,6 +3334,15 @@
+@@ -3079,6 +3341,15 @@
  
  	mutex_lock(&vc->wfc_mutex);
  	scene.commit_count = ++vc->wfc_commit_count;
@@ -494,7 +501,7 @@
  
  	for (z = 0; z < VC_KONA_NUM_PLANES; z++) {
  		struct drm_plane_state *ps;
-@@ -3101,12 +3365,27 @@
+@@ -3101,12 +3372,27 @@
  		ps = plane->state;
  		fb = ps->fb;
  		gem = drm_fb_dma_get_gem_obj(fb, 0);
@@ -524,7 +531,7 @@
  
  		bo = to_vc_kona_bo(&gem->base);
  
-@@ -3124,27 +3403,145 @@
+@@ -3124,27 +3410,145 @@
  		if (!bo->vc_umem_hdl) {
  			bo->vc_umem_hdl = vc_khrn_umem_wrap(vc, (u32)gem->dma_addr,
  							    (u32)gem->base.size);
@@ -679,7 +686,7 @@
  				vc_khrn_umem_acquire(vc, bo->vc_umem_hdl);
  				vc_khrn_task_show(vc, stream_hdl, khrn_fmt,
  						  fb->width, fb->height, fb->pitches[0],
-@@ -3306,6 +3703,9 @@
+@@ -3306,6 +3710,9 @@
  
  	if (crtc->state->event) {
  		spin_lock_irq(&crtc->dev->event_lock);
@@ -689,7 +696,7 @@
  		drm_crtc_send_vblank_event(crtc, crtc->state->event);
  		crtc->state->event = NULL;
  		spin_unlock_irq(&crtc->dev->event_lock);
-@@ -3359,6 +3759,22 @@
+@@ -3359,6 +3766,22 @@
  	.atomic_update = vc_kona_plane_atomic_update,
  };
  
@@ -712,7 +719,7 @@
  static const struct drm_plane_funcs vc_kona_plane_funcs = {
  	.update_plane = drm_atomic_helper_update_plane,
  	.disable_plane = drm_atomic_helper_disable_plane,
-@@ -3366,6 +3782,7 @@
+@@ -3366,6 +3789,7 @@
  	.reset = drm_atomic_helper_plane_reset,
  	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
  	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
@@ -720,7 +727,7 @@
  };
  
  static const u32 vc_kona_formats[] = {
-@@ -3376,8 +3793,70 @@
+@@ -3376,8 +3800,70 @@
  	DRM_FORMAT_RGB565,
  };
  
@@ -792,7 +799,7 @@
  	.atomic_check = drm_atomic_helper_check,
  	.atomic_commit = drm_atomic_helper_commit,
  };
-@@ -3443,6 +3922,13 @@
+@@ -3443,6 +3929,13 @@
  	if (!vc->retire_wq)
  		return -ENOMEM;
  
@@ -806,7 +813,7 @@
  	for (i = 0; i < VC_KONA_EXEC_SLOTS; i++) {
  		vc->slots[i].vc = vc;
  		INIT_WORK(&vc->slots[i].retire_work, vc_kona_retire_work);
-@@ -3500,7 +3986,7 @@
+@@ -3500,7 +3993,7 @@
  					       &vc_kona_plane_funcs,
  					       vc_kona_formats,
  					       ARRAY_SIZE(vc_kona_formats),
@@ -815,7 +822,7 @@
  		if (ret)
  			goto err_vchiq;
  
-@@ -3580,6 +4066,8 @@
+@@ -3580,6 +4073,8 @@
  	}
  err_wq:
  	destroy_workqueue(vc->retire_wq);
@@ -824,7 +831,7 @@
  	return ret;
  }
  
-@@ -3593,6 +4081,8 @@
+@@ -3593,6 +4088,8 @@
  	drm_atomic_helper_shutdown(&vc->drm);
  	flush_workqueue(vc->retire_wq);
  	destroy_workqueue(vc->retire_wq);

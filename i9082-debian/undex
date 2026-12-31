@@ -1,0 +1,3 @@
+#!/bin/sh
+# undex - stop the dex desktop (x11vnc + LXDE + Xorg). Same as `dex stop`.
+exec /usr/local/bin/dex stop

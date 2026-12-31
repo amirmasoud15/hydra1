@@ -1,0 +1,53 @@
+#!/bin/sh
+# dex - LXDE + x11vnc desktop on the GPU (vc_kona modesetting) Xorg.
+# Usage:
+#   dex        start Xorg/LXDE (GPU modesetting) + x11vnc on :5900
+#   dex stop   stop x11vnc, LXDE and Xorg (same as running `undex`)
+#
+# The Xorg config in /etc/X11/xorg.conf.d/99-modesetting.conf selects the
+# modesetting driver (glamor on V3D via /dev/dri). If an fbdev config is
+# present it is moved aside so the GPU driver is always used.
+CONF=/etc/X11/xorg.conf.d
+
+if [ "$1" = "stop" ]; then
+  pkill -x x11vnc 2>/dev/null || true
+  pkill -x lxsession 2>/dev/null || true
+  pkill -x openbox 2>/dev/null || true
+  pkill -x lxpanel 2>/dev/null || true
+  pkill -x pcmanfm 2>/dev/null || true
+  pkill -x Xorg 2>/dev/null || true
+  echo "DEX stopped."
+  exit 0
+fi
+
+# GPU modesetting: disable any fbdev Xorg config, require modesetting one.
+if [ -f "$CONF/10-fbdev.conf" ]; then
+  mv "$CONF/10-fbdev.conf" "$CONF/10-fbdev.conf.bak"
+  echo "dex: fbdev Xorg config disabled, GPU modesetting will be used"
+fi
+if [ ! -f "$CONF/99-modesetting.conf" ]; then
+  echo "dex: WARNING: $CONF/99-modesetting.conf missing, Xorg may use fbdev" >&2
+fi
+
+if ! pgrep -x Xorg >/dev/null 2>&1; then
+  nohup startx -- :0 vt1 -keeptty > /tmp/lxde.log 2>&1 &
+  i=0
+  while [ $i -lt 15 ]; do
+    [ -S /tmp/.X11-unix/X0 ] && [ -f /root/.Xauthority ] && break
+    sleep 1
+    i=$((i + 1))
+  done
+  sleep 2
+fi
+
+if ! pgrep -x x11vnc >/dev/null 2>&1; then
+  # -cursor: send cursor shape/position to the VNC client (our driver has
+  # no hardware cursor plane, so the client renders the pointer itself).
+  x11vnc -display :0 -auth /root/.Xauthority -noshm -forever -shared -rfbport 5900 -nopw -bg -cursor -o /tmp/x11vnc.log >/dev/null 2>&1
+  sleep 1
+fi
+
+IP=$(hostname -I | awk '{print $1}')
+echo "DEX is UP!"
+echo "  Xorg/LXDE (GPU modesetting): running on :0"
+echo "  VNC:       ${IP}:5900"

@@ -412,38 +412,7 @@
  	return ret;
  }
  
-@@ -2950,6 +3138,17 @@
- 	mutex_unlock(&vc->wfc_mutex);
- 
- 	if (vc_kona_enable_vblank && crtc_state) {
-+		/*
-+		 * Take a permanent vblank reference while the CRTC is on.
-+		 * Modesetting's WAIT_VBLANK (Present target MSC) drops its
-+		 * reference before submitting the flip commit, which would
-+		 * otherwise stop our hrtimer and leave armed flip events
-+		 * undelivered (or force immediate sends with a sequence below
-+		 * the Present target), stalling all flips after the first.
-+		 * Holding a reference keeps the timer running so armed events
-+		 * are delivered at the next tick with sequence count+1.
-+		 */
-+		drm_crtc_vblank_get(crtc);
- 		drm_calc_timestamping_constants(crtc, &crtc_state->adjusted_mode);
- 		drm_crtc_vblank_on(crtc);
- 	}
-@@ -2960,8 +3159,11 @@
- {
- 	struct vc_kona_drm *vc = to_vc_kona(crtc->dev);
- 
--	if (vc_kona_enable_vblank)
-+	if (vc_kona_enable_vblank) {
- 		drm_crtc_vblank_off(crtc);
-+		/* Release the permanent reference taken in atomic_enable. */
-+		drm_crtc_vblank_put(crtc);
-+	}
- 
- 	vc_dspc_set_power(vc, VC_DSPC_POWER_OFF);
- }
-@@ -3044,6 +3246,78 @@
+@@ -3044,6 +3232,78 @@
  	}
  }
  
@@ -522,7 +491,7 @@
  static void vc_kona_flush_wfc(struct vc_kona_drm *vc, struct drm_crtc *crtc)
  {
  	struct drm_plane *ordered[VC_KONA_NUM_PLANES] = {};
-@@ -3079,6 +3353,15 @@
+@@ -3079,6 +3339,15 @@
  
  	mutex_lock(&vc->wfc_mutex);
  	scene.commit_count = ++vc->wfc_commit_count;
@@ -538,7 +507,7 @@
  
  	for (z = 0; z < VC_KONA_NUM_PLANES; z++) {
  		struct drm_plane_state *ps;
-@@ -3101,12 +3384,27 @@
+@@ -3101,12 +3370,27 @@
  		ps = plane->state;
  		fb = ps->fb;
  		gem = drm_fb_dma_get_gem_obj(fb, 0);
@@ -568,7 +537,7 @@
  
  		bo = to_vc_kona_bo(&gem->base);
  
-@@ -3117,34 +3415,172 @@
+@@ -3117,34 +3401,172 @@
  		if (bo_fence) {
  			if (!dma_fence_is_signaled(bo_fence))
  				dma_fence_wait_timeout(bo_fence, false,
@@ -751,9 +720,11 @@
  				vc_khrn_umem_acquire(vc, bo->vc_umem_hdl);
  				vc_khrn_task_show(vc, stream_hdl, khrn_fmt,
  						  fb->width, fb->height, fb->pitches[0],
-@@ -3306,7 +3742,42 @@
+@@ -3305,10 +3727,59 @@
+ 	}
  
  	if (crtc->state->event) {
++		bool armed = false;
  		spin_lock_irq(&crtc->dev->event_lock);
 -		drm_crtc_send_vblank_event(crtc, crtc->state->event);
 +		/*
@@ -790,11 +761,26 @@
 +			e->sequence = drm_crtc_vblank_count(crtc) + 1;
 +			list_add_tail(&e->base.link,
 +				      &crtc->dev->vblank_event_list);
++			armed = true;
 +		} else
 +			drm_crtc_send_vblank_event(crtc, crtc->state->event);
  		crtc->state->event = NULL;
  		spin_unlock_irq(&crtc->dev->event_lock);
++
++		/*
++		 * Deliver the armed event right away by advancing the software
++		 * vblank count by one tick. The event's own vblank reference
++		 * (taken at atomic state creation) keeps the core enabled here,
++		 * so handle_vblank increments count to our armed sequence and
++		 * sends it synchronously with exactly sequence count+1 -- the
++		 * value modesetting's Present target MSC expects. (r20's
++		 * permanent reference corrupted the core refcount instead.)
++		 */
++		if (armed)
++			drm_crtc_handle_vblank(crtc);
  	}
+ }
+ 
 @@ -3359,6 +3830,22 @@
  	.atomic_update = vc_kona_plane_atomic_update,
  };

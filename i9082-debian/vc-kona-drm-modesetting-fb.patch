@@ -1,6 +1,14 @@
 --- a/drivers/gpu/drm/broadcom/vc_kona_drm.c
 +++ b/drivers/gpu/drm/broadcom/vc_kona_drm.c
-@@ -356,6 +356,13 @@
+@@ -33,6 +33,7 @@
+ #include <linux/uaccess.h>
+ #include <linux/vmalloc.h>
+ #include <linux/workqueue.h>
++#include <asm/cacheflush.h>
+ #ifdef CONFIG_KERNEL_MODE_NEON
+ #include <asm/neon.h>
+ #include <asm/simd.h>
+@@ -356,6 +357,13 @@
  	bool overflow;
  };
  
@@ -14,7 +22,7 @@
  struct vc_kona_drm {
  	struct drm_device drm;
  	struct drm_plane planes[VC_KONA_NUM_PLANES];
-@@ -393,6 +400,13 @@
+@@ -393,6 +401,13 @@
  	u32 wfc_reply_len;
  	struct wfc_commit_scene_msg wfc_commit_msg;
  
@@ -28,7 +36,7 @@
  	/* VCHIQ 'dspc' v2 LCD panel power control */
  	struct mutex dspc_mutex;
  	unsigned int dspc_svc;
-@@ -1790,7 +1804,54 @@
+@@ -1790,7 +1805,54 @@
  	if (!obj)
  		return -ENOENT;
  
@@ -83,7 +91,7 @@
  	drm_gem_object_put(obj);
  	return 0;
  }
-@@ -1842,7 +1903,8 @@
+@@ -1842,7 +1904,8 @@
  
  	timeout = args->timeout_ns ?
  		  nsecs_to_jiffies(min_t(u64, args->timeout_ns, 5ULL * NSEC_PER_SEC)) :
@@ -93,7 +101,7 @@
  	ret = dma_fence_wait_timeout(fence, true, timeout);
  	dma_fence_put(fence);
  	if (ret == 0)
-@@ -1880,7 +1942,8 @@
+@@ -1880,7 +1943,8 @@
  
  	timeout = args->timeout_ns ?
  		  nsecs_to_jiffies(min_t(u64, args->timeout_ns, 5ULL * NSEC_PER_SEC)) :
@@ -103,7 +111,7 @@
  	ret = dma_fence_wait_timeout(fence, true, timeout);
  	dma_fence_put(fence);
  	drm_gem_object_put(obj);
-@@ -3044,6 +3107,41 @@
+@@ -3044,6 +3108,41 @@
  	}
  }
  
@@ -145,7 +153,7 @@
  static void vc_kona_flush_wfc(struct vc_kona_drm *vc, struct drm_crtc *crtc)
  {
  	struct drm_plane *ordered[VC_KONA_NUM_PLANES] = {};
-@@ -3108,6 +3206,13 @@
+@@ -3108,6 +3207,13 @@
  		if (!khrn_fmt)
  			continue;
  
@@ -159,7 +167,7 @@
  		bo = to_vc_kona_bo(&gem->base);
  
  		/* Ensure any in-flight V3D render into this BO has retired */
-@@ -3136,15 +3241,87 @@
+@@ -3136,15 +3242,119 @@
  
  		{
  			u64 bo_seq = READ_ONCE(bo->seqno);
@@ -216,10 +224,42 @@
 +							sh->umem_hdl, &sh->dma, sh->size);
 +				}
 +				if (sh->vaddr && sh->umem_hdl) {
++					/*
++					 * V3D writes bypass the CPU L1 cache: our coherent mapping
++					 * may hold stale lines (e.g. zeros from the set_tiling
++					 * padding memset), and dma_sync_* is a no-op for coherent
++					 * devices. Force L1 out before reading the BO on the CPU
++					 * (Cortex-A9 L1 is write-through, so flush_range's clean
++					 * half has no dirty data to write back over GPU results).
++					 */
++					dma_sync_single_for_cpu(vc->drm.dev,
++								gem->dma_addr + fb->offsets[0],
++								src_avail, DMA_FROM_DEVICE);
++					dmac_flush_range(gem->vaddr + fb->offsets[0],
++								       (u8 *)gem->vaddr + fb->offsets[0] + src_avail);
 +					vc_kona_detile_copy(sh->vaddr,
 +							    gem->vaddr + fb->offsets[0],
 +							    src_avail, fb->width,
 +							    fb->height, cpp);
++					/* Push shadow contents out of the CPU caches for firmware DMA */
++					dmac_flush_range(sh->vaddr, (u8 *)sh->vaddr + need);
++					dma_sync_single_for_device(vc->drm.dev, sh->dma, need,
++								DMA_TO_DEVICE);
++					{
++						const u32 *sp = gem->vaddr + fb->offsets[0];
++						const u32 *dp = sh->vaddr;
++						size_t lim = min(src_avail, need) / 4;
++						size_t i, snz = 0, dnz = 0;
++						u32 first = 0;
++						for (i = 0; i < lim; i += 997) {
++							if (sp[i]) { snz++; if (!first) first = sp[i]; }
++							if (dp[i]) dnz++;
++						}
++						dev_info_ratelimited(vc->drm.dev,
++							"detile copy seq=%llu src_nz=%zu dst_nz=%zu first=0x%08x sh_dma=%pad gem_dma=%pad\n",
++							(unsigned long long)bo_seq, snz, dnz, first,
++							&sh->dma, &gem->dma_addr);
++					}
 +					vc_khrn_umem_acquire(vc, sh->umem_hdl);
 +					ret = vc_khrn_task_show(vc, stream_hdl, khrn_fmt,
 +							    fb->width, fb->height,
@@ -254,7 +294,7 @@
  				vc_khrn_umem_acquire(vc, bo->vc_umem_hdl);
  				vc_khrn_task_show(vc, stream_hdl, khrn_fmt,
  						  fb->width, fb->height, fb->pitches[0],
-@@ -3359,6 +3536,22 @@
+@@ -3359,6 +3569,22 @@
  	.atomic_update = vc_kona_plane_atomic_update,
  };
  
@@ -277,7 +317,7 @@
  static const struct drm_plane_funcs vc_kona_plane_funcs = {
  	.update_plane = drm_atomic_helper_update_plane,
  	.disable_plane = drm_atomic_helper_disable_plane,
-@@ -3366,6 +3559,7 @@
+@@ -3366,6 +3592,7 @@
  	.reset = drm_atomic_helper_plane_reset,
  	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
  	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
@@ -285,7 +325,7 @@
  };
  
  static const u32 vc_kona_formats[] = {
-@@ -3376,8 +3570,70 @@
+@@ -3376,8 +3603,70 @@
  	DRM_FORMAT_RGB565,
  };
  
@@ -357,7 +397,7 @@
  	.atomic_check = drm_atomic_helper_check,
  	.atomic_commit = drm_atomic_helper_commit,
  };
-@@ -3500,7 +3756,7 @@
+@@ -3500,7 +3789,7 @@
  					       &vc_kona_plane_funcs,
  					       vc_kona_formats,
  					       ARRAY_SIZE(vc_kona_formats),

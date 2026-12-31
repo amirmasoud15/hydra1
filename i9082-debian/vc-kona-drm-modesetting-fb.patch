@@ -36,7 +36,38 @@
  	/* VCHIQ 'dspc' v2 LCD panel power control */
  	struct mutex dspc_mutex;
  	unsigned int dspc_svc;
-@@ -1790,7 +1805,54 @@
+@@ -453,6 +468,15 @@
+ 	atomic64_t next_seqno;
+ 	u64 finished_seqno;
+ 	u64 finished_render_id;
++	/* r8 submit timing instrumentation (usec accumulators) */
++	atomic64_t tm_slot_us;
++	atomic64_t tm_xmit_us;
++	atomic64_t tm_send_us;
++	atomic64_t tm_syncwait_us;
++	atomic64_t tm_flush_us;
++	atomic64_t tm_submits;
++	atomic64_t tm_retire_us;
++	atomic64_t tm_retires;
+ };
+ 
+ static inline struct vc_kona_drm *to_vc_kona(struct drm_device *drm)
+@@ -1522,7 +1546,14 @@
+ 	u32 i;
+ 
+ 	if (slot->render_id && vc->khrn_v3d_enabled) {
++		{ ktime_t _t0 = ktime_get();
+ 		kh_ret = vc_khrn_wait(vc, slot->render_id);
++		atomic64_add((long long)ktime_to_us(ktime_sub(ktime_get(), _t0)), &vc->tm_retire_us);
++		s64 n = atomic64_inc_return(&vc->tm_retires);
++		if ((n & 15) == 0)
++			dev_info_ratelimited(vc->drm.dev,
++				"retire timing x%lld avg khrn_wait us: %lld\n",
++				(long long)n, (long long)((u32)atomic64_read(&vc->tm_retire_us) / (u32)n)); }
+ 		if (kh_ret) {
+ 			dev_err_ratelimited(vc->drm.dev,
+ 					    "V3D KHST wait failed (%d, seq=%llu, id=%llu)\n",
+@@ -1790,7 +1821,54 @@
  	if (!obj)
  		return -ENOENT;
  
@@ -91,7 +122,7 @@
  	drm_gem_object_put(obj);
  	return 0;
  }
-@@ -1842,7 +1904,8 @@
+@@ -1842,7 +1920,8 @@
  
  	timeout = args->timeout_ns ?
  		  nsecs_to_jiffies(min_t(u64, args->timeout_ns, 5ULL * NSEC_PER_SEC)) :
@@ -101,7 +132,7 @@
  	ret = dma_fence_wait_timeout(fence, true, timeout);
  	dma_fence_put(fence);
  	if (ret == 0)
-@@ -1880,7 +1943,8 @@
+@@ -1880,7 +1959,8 @@
  
  	timeout = args->timeout_ns ?
  		  nsecs_to_jiffies(min_t(u64, args->timeout_ns, 5ULL * NSEC_PER_SEC)) :
@@ -111,13 +142,27 @@
  	ret = dma_fence_wait_timeout(fence, true, timeout);
  	dma_fence_put(fence);
  	drm_gem_object_put(obj);
-@@ -2292,7 +2356,21 @@
+@@ -2283,7 +2363,9 @@
+ 		oversized_exec = (sr_aligned + args->uniforms_size) >
+ 				 VC_KONA_EXEC_SLOT_SIZE;
+ 		if (oversized_exec) {
++			ktime_t _t0 = ktime_get();
+ 			flush_workqueue(vc->retire_wq);
++			atomic64_add((long long)ktime_to_us(ktime_sub(ktime_get(), _t0)), &vc->tm_flush_us);
+ 			slot_idx = 0;
+ 			slot = &vc->slots[0];
+ 			slot_exec_vaddr = vc->exec_vaddr;
+@@ -2292,7 +2374,25 @@
  			slot_idx = vc->slot_head % VC_KONA_EXEC_SLOTS;
  			vc->slot_head++;
  			slot = &vc->slots[slot_idx];
 -			wait_for_completion(&slot->retired);
-+			if (!wait_for_completion_timeout(&slot->retired,
-+					msecs_to_jiffies(3000))) {
++			ktime_t _t0 = ktime_get();
++			bool _expired;
++			_expired = !wait_for_completion_timeout(&slot->retired,
++					msecs_to_jiffies(3000));
++			atomic64_add((long long)ktime_to_us(ktime_sub(ktime_get(), _t0)), &vc->tm_slot_us);
++			if (_expired) {
 +				dev_warn_ratelimited(drm->dev,
 +					"submit slot %u retire timeout (seq=%llu), dropping job\n",
 +					slot_idx, (unsigned long long)seqno);
@@ -134,7 +179,30 @@
  			slot_exec_vaddr = (u8 *)vc->exec_vaddr +
  					  (size_t)slot_idx * VC_KONA_EXEC_SLOT_SIZE;
  			slot_exec_dma = vc->exec_dma +
-@@ -2747,7 +2825,11 @@
+@@ -2646,10 +2746,14 @@
+ 				wmb();
+ 
+ 				mutex_lock(&vc->khst_tx_mutex);
++				ktime_t _t0 = ktime_get();
++				ktime_t _t1;
+ 				kh_ret = vc_khrn_unmem_transmit_locked(vc,
+ 								       fm.buf, front_len,
+ 								       fm.buf + VC_KHRN_FMEM_SIZE - back_len,
+ 								       back_len, &upload_id);
++				_t1 = ktime_get();
++				atomic64_add((long long)ktime_to_us(ktime_sub(_t1, _t0)), &vc->tm_xmit_us);
+ 				if (!kh_ret) {
+ 					kh_ret = vc_khrn_submit_bin_render_locked(vc,
+ 										  KHRN_REQ_TASK_BIN,
+@@ -2672,6 +2776,7 @@
+ 					if (!kh_ret)
+ 						vc->khrn_last_render_id = render_id;
+ 				}
++				atomic64_add((long long)ktime_to_us(ktime_sub(ktime_get(), _t1)), &vc->tm_send_us);
+ 				mutex_unlock(&vc->khst_tx_mutex);
+ 
+ 				if (kh_ret) {
+@@ -2747,9 +2852,15 @@
  
  						queue_work(vc->retire_wq, &slot->retire_work);
  						if (oversized_exec)
@@ -145,9 +213,32 @@
 +									"submit oversized retire timeout (seq=%llu)\n",
 +									(unsigned long long)seqno);
  					} else {
++						{ ktime_t _t0 = ktime_get();
  						vc_khrn_wait(vc, render_id);
++						atomic64_add((long long)ktime_to_us(ktime_sub(ktime_get(), _t0)), &vc->tm_syncwait_us); }
  						WRITE_ONCE(vc->finished_seqno, seqno);
-@@ -3044,6 +3126,41 @@
+ 						WRITE_ONCE(vc->finished_render_id, render_id);
+ 						if (out_sync) {
+@@ -2782,6 +2893,18 @@
+ 			dma_fence_put(stub);
+ 		}
+ 	}
++	{
++		s64 n = atomic64_inc_return(&vc->tm_submits);
++		if ((n & 15) == 0)
++			dev_info_ratelimited(drm->dev,
++				"submit timing x%lld avg us: slot=%lld xmit=%lld send=%lld syncwait=%lld flush=%lld\n",
++				(long long)n,
++				(long long)((u32)atomic64_read(&vc->tm_slot_us) / (u32)n),
++				(long long)((u32)atomic64_read(&vc->tm_xmit_us) / (u32)n),
++				(long long)((u32)atomic64_read(&vc->tm_send_us) / (u32)n),
++				(long long)((u32)atomic64_read(&vc->tm_syncwait_us) / (u32)n),
++				(long long)((u32)atomic64_read(&vc->tm_flush_us) / (u32)n));
++	}
+ 	mutex_unlock(&vc->submit_mutex);
+ 
+ 	if (ret)
+@@ -3044,6 +3167,41 @@
  	}
  }
  
@@ -189,7 +280,7 @@
  static void vc_kona_flush_wfc(struct vc_kona_drm *vc, struct drm_crtc *crtc)
  {
  	struct drm_plane *ordered[VC_KONA_NUM_PLANES] = {};
-@@ -3108,6 +3225,13 @@
+@@ -3108,6 +3266,13 @@
  		if (!khrn_fmt)
  			continue;
  
@@ -203,7 +294,7 @@
  		bo = to_vc_kona_bo(&gem->base);
  
  		/* Ensure any in-flight V3D render into this BO has retired */
-@@ -3136,15 +3260,119 @@
+@@ -3136,15 +3301,119 @@
  
  		{
  			u64 bo_seq = READ_ONCE(bo->seqno);
@@ -330,7 +421,7 @@
  				vc_khrn_umem_acquire(vc, bo->vc_umem_hdl);
  				vc_khrn_task_show(vc, stream_hdl, khrn_fmt,
  						  fb->width, fb->height, fb->pitches[0],
-@@ -3359,6 +3587,22 @@
+@@ -3359,6 +3628,22 @@
  	.atomic_update = vc_kona_plane_atomic_update,
  };
  
@@ -353,7 +444,7 @@
  static const struct drm_plane_funcs vc_kona_plane_funcs = {
  	.update_plane = drm_atomic_helper_update_plane,
  	.disable_plane = drm_atomic_helper_disable_plane,
-@@ -3366,6 +3610,7 @@
+@@ -3366,6 +3651,7 @@
  	.reset = drm_atomic_helper_plane_reset,
  	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
  	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
@@ -361,7 +452,7 @@
  };
  
  static const u32 vc_kona_formats[] = {
-@@ -3376,8 +3621,70 @@
+@@ -3376,8 +3662,70 @@
  	DRM_FORMAT_RGB565,
  };
  
@@ -433,7 +524,7 @@
  	.atomic_check = drm_atomic_helper_check,
  	.atomic_commit = drm_atomic_helper_commit,
  };
-@@ -3500,7 +3807,7 @@
+@@ -3500,7 +3848,7 @@
  					       &vc_kona_plane_funcs,
  					       vc_kona_formats,
  					       ARRAY_SIZE(vc_kona_formats),

@@ -412,7 +412,38 @@
  	return ret;
  }
  
-@@ -3044,6 +3232,78 @@
+@@ -2950,6 +3138,17 @@
+ 	mutex_unlock(&vc->wfc_mutex);
+ 
+ 	if (vc_kona_enable_vblank && crtc_state) {
++		/*
++		 * Take a permanent vblank reference while the CRTC is on.
++		 * Modesetting's WAIT_VBLANK (Present target MSC) drops its
++		 * reference before submitting the flip commit, which would
++		 * otherwise stop our hrtimer and leave armed flip events
++		 * undelivered (or force immediate sends with a sequence below
++		 * the Present target), stalling all flips after the first.
++		 * Holding a reference keeps the timer running so armed events
++		 * are delivered at the next tick with sequence count+1.
++		 */
++		drm_crtc_vblank_get(crtc);
+ 		drm_calc_timestamping_constants(crtc, &crtc_state->adjusted_mode);
+ 		drm_crtc_vblank_on(crtc);
+ 	}
+@@ -2960,8 +3159,11 @@
+ {
+ 	struct vc_kona_drm *vc = to_vc_kona(crtc->dev);
+ 
+-	if (vc_kona_enable_vblank)
++	if (vc_kona_enable_vblank) {
+ 		drm_crtc_vblank_off(crtc);
++		/* Release the permanent reference taken in atomic_enable. */
++		drm_crtc_vblank_put(crtc);
++	}
+ 
+ 	vc_dspc_set_power(vc, VC_DSPC_POWER_OFF);
+ }
+@@ -3044,6 +3246,78 @@
  	}
  }
  
@@ -491,7 +522,7 @@
  static void vc_kona_flush_wfc(struct vc_kona_drm *vc, struct drm_crtc *crtc)
  {
  	struct drm_plane *ordered[VC_KONA_NUM_PLANES] = {};
-@@ -3079,6 +3339,15 @@
+@@ -3079,6 +3353,15 @@
  
  	mutex_lock(&vc->wfc_mutex);
  	scene.commit_count = ++vc->wfc_commit_count;
@@ -507,7 +538,7 @@
  
  	for (z = 0; z < VC_KONA_NUM_PLANES; z++) {
  		struct drm_plane_state *ps;
-@@ -3101,12 +3370,27 @@
+@@ -3101,12 +3384,27 @@
  		ps = plane->state;
  		fb = ps->fb;
  		gem = drm_fb_dma_get_gem_obj(fb, 0);
@@ -537,7 +568,7 @@
  
  		bo = to_vc_kona_bo(&gem->base);
  
-@@ -3117,34 +3401,172 @@
+@@ -3117,34 +3415,172 @@
  		if (bo_fence) {
  			if (!dma_fence_is_signaled(bo_fence))
  				dma_fence_wait_timeout(bo_fence, false,
@@ -720,7 +751,7 @@
  				vc_khrn_umem_acquire(vc, bo->vc_umem_hdl);
  				vc_khrn_task_show(vc, stream_hdl, khrn_fmt,
  						  fb->width, fb->height, fb->pitches[0],
-@@ -3306,7 +3728,42 @@
+@@ -3306,7 +3742,42 @@
  
  	if (crtc->state->event) {
  		spin_lock_irq(&crtc->dev->event_lock);
@@ -764,7 +795,7 @@
  		crtc->state->event = NULL;
  		spin_unlock_irq(&crtc->dev->event_lock);
  	}
-@@ -3359,6 +3816,22 @@
+@@ -3359,6 +3830,22 @@
  	.atomic_update = vc_kona_plane_atomic_update,
  };
  
@@ -787,7 +818,7 @@
  static const struct drm_plane_funcs vc_kona_plane_funcs = {
  	.update_plane = drm_atomic_helper_update_plane,
  	.disable_plane = drm_atomic_helper_disable_plane,
-@@ -3366,6 +3839,7 @@
+@@ -3366,6 +3853,7 @@
  	.reset = drm_atomic_helper_plane_reset,
  	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
  	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
@@ -795,7 +826,7 @@
  };
  
  static const u32 vc_kona_formats[] = {
-@@ -3376,8 +3850,70 @@
+@@ -3376,8 +3864,70 @@
  	DRM_FORMAT_RGB565,
  };
  
@@ -867,7 +898,7 @@
  	.atomic_check = drm_atomic_helper_check,
  	.atomic_commit = drm_atomic_helper_commit,
  };
-@@ -3443,6 +3979,13 @@
+@@ -3443,6 +3993,13 @@
  	if (!vc->retire_wq)
  		return -ENOMEM;
  
@@ -881,7 +912,7 @@
  	for (i = 0; i < VC_KONA_EXEC_SLOTS; i++) {
  		vc->slots[i].vc = vc;
  		INIT_WORK(&vc->slots[i].retire_work, vc_kona_retire_work);
-@@ -3500,7 +4043,7 @@
+@@ -3500,7 +4057,7 @@
  					       &vc_kona_plane_funcs,
  					       vc_kona_formats,
  					       ARRAY_SIZE(vc_kona_formats),
@@ -890,7 +921,7 @@
  		if (ret)
  			goto err_vchiq;
  
-@@ -3580,6 +4123,8 @@
+@@ -3580,6 +4137,8 @@
  	}
  err_wq:
  	destroy_workqueue(vc->retire_wq);
@@ -899,7 +930,7 @@
  	return ret;
  }
  
-@@ -3593,6 +4138,8 @@
+@@ -3593,6 +4152,8 @@
  	drm_atomic_helper_shutdown(&vc->drm);
  	flush_workqueue(vc->retire_wq);
  	destroy_workqueue(vc->retire_wq);

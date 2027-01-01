@@ -766,6 +766,27 @@
  	return ret;
  }
  
+@@ -2854,16 +3209,16 @@
+ 	switch (drm_fmt) {
+ 	case DRM_FORMAT_ABGR8888:
+ 		*has_alpha = true;
+-		return KHRN_FMT_ABGR_8888_RSO;
++		return KHRN_FMT_ARGB_8888_RSO;
+ 	case DRM_FORMAT_XBGR8888:
+ 		*has_alpha = false;
+-		return KHRN_FMT_XBGR_8888_RSO;
++		return KHRN_FMT_XRGB_8888_RSO;
+ 	case DRM_FORMAT_ARGB8888:
+ 		*has_alpha = true;
+-		return KHRN_FMT_ARGB_8888_RSO;
++		return KHRN_FMT_ABGR_8888_RSO;
+ 	case DRM_FORMAT_XRGB8888:
+ 		*has_alpha = false;
+-		return KHRN_FMT_XRGB_8888_RSO;
++		return KHRN_FMT_XBGR_8888_RSO;
+ 	case DRM_FORMAT_RGB565:
+ 		*has_alpha = false;
+ 		return KHRN_FMT_RGB_565_RSO;
 @@ -2906,6 +3261,30 @@
  	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
  };
@@ -1112,13 +1133,13 @@
 +					}
 +				}
 +			}
-+			if (!use_shadow && (!bo_seq || bo->wfc_shown_epoch != vc->wfc_epoch ||
-+				   bo->wfc_shown_seqno != bo_seq ||
-+				   bo->wfc_shown_fmt != khrn_fmt ||
-+				   bo->wfc_shown_w != fb->width ||
-+				   bo->wfc_shown_h != fb->height ||
-+				   bo->wfc_shown_pitch != fb->pitches[0] ||
-+				   bo->wfc_shown_off != fb->offsets[0])) {
++			/* Always re-show the full plane on every commit: the cached
++			 * shown_* skip could leave the WFC stream pointing at a stale
++			 * source after damage-only updates (e.g. desktop icon hover
++			 * repaint), leaving restored regions with wrong colours.
++			 * task_show is one RPC per commit; commits are flip/modeset-
++			 * rate, not per-submit. */
++			if (!use_shadow) {
  				vc_khrn_umem_acquire(vc, bo->vc_umem_hdl);
  				vc_khrn_task_show(vc, stream_hdl, khrn_fmt,
  						  fb->width, fb->height, fb->pitches[0],
@@ -1172,7 +1193,7 @@
  static const struct drm_plane_funcs vc_kona_plane_funcs = {
  	.update_plane = drm_atomic_helper_update_plane,
  	.disable_plane = drm_atomic_helper_disable_plane,
-@@ -3366,6 +4012,7 @@
+@@ -3366,18 +4012,81 @@
  	.reset = drm_atomic_helper_plane_reset,
  	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
  	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
@@ -1180,7 +1201,12 @@
  };
  
  static const u32 vc_kona_formats[] = {
-@@ -3376,8 +4023,70 @@
+-	DRM_FORMAT_ABGR8888,
++	DRM_FORMAT_XRGB8888,
+ 	DRM_FORMAT_XBGR8888,
+ 	DRM_FORMAT_ARGB8888,
+-	DRM_FORMAT_XRGB8888,
++	DRM_FORMAT_ABGR8888,
  	DRM_FORMAT_RGB565,
  };
  

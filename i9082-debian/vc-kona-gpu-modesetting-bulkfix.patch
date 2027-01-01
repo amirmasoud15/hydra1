@@ -1,0 +1,1180 @@
+diff --git a/drivers/gpu/drm/broadcom/vc_kona_drm.c b/drivers/gpu/drm/broadcom/vc_kona_drm.c
+index 89fe91f..817f023 100644
+--- a/drivers/gpu/drm/broadcom/vc_kona_drm.c
++++ b/drivers/gpu/drm/broadcom/vc_kona_drm.c
+@@ -33,6 +33,7 @@
+ #include <linux/uaccess.h>
+ #include <linux/vmalloc.h>
+ #include <linux/workqueue.h>
++#include <asm/cacheflush.h>
+ #ifdef CONFIG_KERNEL_MODE_NEON
+ #include <asm/neon.h>
+ #include <asm/simd.h>
+@@ -356,6 +357,13 @@ struct vc_kona_fmem {
+ 	bool overflow;
+ };
+ 
++struct vc_kona_detile_shadow {
++	void *vaddr;
++	dma_addr_t dma;
++	size_t size;
++	u32 umem_hdl;
++};
++
+ struct vc_kona_drm {
+ 	struct drm_device drm;
+ 	struct drm_plane planes[VC_KONA_NUM_PLANES];
+@@ -372,6 +380,7 @@ struct vc_kona_drm {
+ 	bool suspended;
+ 	struct hrtimer vblank_timer;
+ 	bool vblank_enabled;
++	struct drm_pending_vblank_event *pending_event;
+ 
+ 	/* VCHIQ connection */
+ 	struct vchiq_instance *vchiq_inst;
+@@ -393,6 +402,13 @@ struct vc_kona_drm {
+ 	u32 wfc_reply_len;
+ 	struct wfc_commit_scene_msg wfc_commit_msg;
+ 
++	/* Linear shadow buffers used to detile VC4_T_TILED scanout BOs
++	 * (WFCI streams here are pitch-linear). Lazily allocated in
++	 * vc_kona_flush_wfc() under wfc_mutex and never freed;
++	 * firmware umem handles leak on grow (handful of planes).
++	 */
++	struct vc_kona_detile_shadow detile_shadow[VC_KONA_NUM_PLANES];
++
+ 	/* VCHIQ 'dspc' v2 LCD panel power control */
+ 	struct mutex dspc_mutex;
+ 	unsigned int dspc_svc;
+@@ -446,6 +462,7 @@ struct vc_kona_drm {
+ 
+ 	/* Pipelined 3D job slots & dma_fence retirement */
+ 	struct workqueue_struct *retire_wq;
++	struct workqueue_struct *put_wq;
+ 	struct vc_kona_job_slot slots[VC_KONA_EXEC_SLOTS];
+ 	u32 slot_head;
+ 	u64 fence_context;
+@@ -453,6 +470,22 @@ struct vc_kona_drm {
+ 	atomic64_t next_seqno;
+ 	u64 finished_seqno;
+ 	u64 finished_render_id;
++	/* r8 submit timing instrumentation (usec accumulators) */
++	atomic64_t tm_slot_us;
++	atomic64_t tm_xmit_us;
++	atomic64_t tm_send_us;
++	atomic64_t tm_syncwait_us;
++	atomic64_t tm_flush_us;
++	atomic64_t tm_submits;
++	atomic64_t tm_retire_us;
++	atomic64_t tm_retires;
++	atomic64_t tm_build_us;
++	atomic64_t tm_total_us;
++	atomic64_t tm_ioctls;
++	atomic64_t tm_waitseq_us;
++	atomic64_t tm_waitseq_n;
++	atomic64_t tm_waitbo_us;
++	atomic64_t tm_waitbo_n;
+ };
+ 
+ static inline struct vc_kona_drm *to_vc_kona(struct drm_device *drm)
+@@ -467,6 +500,8 @@ static inline struct vc_kona_bo *to_vc_kona_bo(struct drm_gem_object *obj)
+ 
+ /* ---- VCHIQ 'WFCI' v10 Multi-Plane HVS Compositor Helpers ---- */
+ 
++static void vc_kona_send_pending_vblank(struct vc_kona_drm *vc);
++
+ static int vc_wfc_vchiq_cb(struct vchiq_instance *inst, enum vchiq_reason reason,
+ 			   struct vchiq_header *hdr, unsigned int handle,
+ 			   void *bulk_userdata)
+@@ -488,6 +523,7 @@ static int vc_wfc_vchiq_cb(struct vchiq_instance *inst, enum vchiq_reason reason
+ 					      ev_mask, hdr->size);
+ 				if ((ev_mask & 1) && READ_ONCE(vc->vblank_enabled)) {
+ 					drm_crtc_handle_vblank(&vc->crtc);
++					vc_kona_send_pending_vblank(vc);
+ 					hrtimer_start(&vc->vblank_timer,
+ 						      ns_to_ktime(VC_KONA_VBLANK_PERIOD_NS),
+ 						      HRTIMER_MODE_REL);
+@@ -1151,6 +1187,10 @@ static int vc_khrn_unmem_transmit_locked(struct vc_kona_drm *vc,
+ 	if (!ret)
+ 		ret = vchiq_bulk_transmit(vc->vchiq_inst, vc->khst_svc, back, back_len,
+ 					  NULL, VCHIQ_BULK_MODE_BLOCKING);
++	if (ret)
++		dev_err_ratelimited(vc->drm.dev,
++				    "khst unmem bulk transmit failed (%d, front=%u back=%u)\n",
++				    ret, front_len, back_len);
+ 	vchiq_release_service(vc->vchiq_inst, vc->khst_svc);
+ 	return ret;
+ }
+@@ -1513,20 +1553,72 @@ static struct dma_fence *vc_kona_fence_create(struct vc_kona_drm *vc, u64 seqno)
+ 	return &f->base;
+ }
+ 
++struct vc_kona_put_work {
++	struct work_struct work;
++	struct drm_gem_object **bos;
++	u32 bo_count;
++};
++
++/*
++ * BO release runs on its own workqueue: drm_gem_object_put() may enter
++ * vc_kona_gem_free_object(), which waits on bo->last_fence -- possibly a
++ * fence of a NEWER job whose retire work is queued behind this one on the
++ * ordered retire queue. Putting BOs inline in retire can therefore
++ * deadlock the retire thread (r9 fence-early signalling widened the race).
++ */
++static void vc_kona_put_bos_work(struct work_struct *work)
++{
++	struct vc_kona_put_work *pw = container_of(work, struct vc_kona_put_work, work);
++	u32 i;
++
++	for (i = 0; i < pw->bo_count; i++) {
++		if (pw->bos[i])
++			drm_gem_object_put(pw->bos[i]);
++	}
++	kvfree(pw->bos);
++	kfree(pw);
++}
++
+ static void vc_kona_retire_work(struct work_struct *work)
+ {
+ 	struct vc_kona_job_slot *slot =
+ 		container_of(work, struct vc_kona_job_slot, retire_work);
+ 	struct vc_kona_drm *vc = slot->vc;
++	struct dma_fence *fence = NULL;
++	unsigned long flags;
+ 	int kh_ret;
+ 	u32 i;
+ 
++	/*
++	 * Signal fence BEFORE khrn_wait (r9 behaviour restored in r16):
++	 * signalling after the wait (r15) hung the whole phone -- BO frees
++	 * wait on bo->last_fence (see vc_kona_put_bos_work comment) and
++	 * late signalling deadlocks that chain. Detile pacing is instead
++	 * done in vc_kona_flush_wfc() by waiting on finished_seqno.
++	 */
++	spin_lock_irqsave(&vc->fence_lock, flags);
++	fence = slot->fence;
++	slot->fence = NULL;
++	spin_unlock_irqrestore(&vc->fence_lock, flags);
++
++	if (fence) {
++		dma_fence_signal(fence);
++		dma_fence_put(fence);
++	}
++
+ 	if (slot->render_id && vc->khrn_v3d_enabled) {
++		{ ktime_t _t0 = ktime_get();
+ 		kh_ret = vc_khrn_wait(vc, slot->render_id);
++		atomic64_add((long long)ktime_to_us(ktime_sub(ktime_get(), _t0)), &vc->tm_retire_us);
++		s64 n = atomic64_inc_return(&vc->tm_retires);
++		if ((n & 15) == 0)
++			dev_info_ratelimited(vc->drm.dev,
++				"retire timing x%lld avg khrn_wait us: %lld\n",
++				(long long)n, (long long)((u32)atomic64_read(&vc->tm_retire_us) / (u32)n)); }
+ 		if (kh_ret) {
+ 			dev_err_ratelimited(vc->drm.dev,
+-					    "V3D KHST wait failed (%d, seq=%llu, id=%llu)\n",
+-					    kh_ret, slot->seqno, slot->render_id);
++				"V3D KHST wait failed (%d, seq=%llu, id=%llu)\n",
++				kh_ret, slot->seqno, slot->render_id);
+ 			if (++vc->khrn_timeouts >= 8) {
+ 				dev_err(vc->drm.dev,
+ 					"Disabling V3D KHST offload after %u timeouts\n",
+@@ -1543,32 +1635,21 @@ static void vc_kona_retire_work(struct work_struct *work)
+ 	if (slot->render_id > READ_ONCE(vc->finished_render_id))
+ 		WRITE_ONCE(vc->finished_render_id, slot->render_id);
+ 
+-	/*
+-	 * Signal fence BEFORE releasing BO references so any final BO free
+-	 * waiting on bo->last_fence returns immediately without deadlocking.
+-	 */
+-	{
+-		struct dma_fence *fence;
+-		unsigned long flags;
+-
+-		spin_lock_irqsave(&vc->fence_lock, flags);
+-		fence = slot->fence;
+-		slot->fence = NULL;
+-		slot->seqno = 0;
+-		spin_unlock_irqrestore(&vc->fence_lock, flags);
+-
+-		if (fence) {
+-			dma_fence_signal(fence);
+-			dma_fence_put(fence);
+-		}
+-	}
+-
+ 	if (slot->bos) {
+-		for (i = 0; i < slot->bo_count; i++) {
+-			if (slot->bos[i])
+-				drm_gem_object_put(slot->bos[i]);
++		struct vc_kona_put_work *pw = kmalloc(sizeof(*pw), GFP_KERNEL);
++
++		if (pw) {
++			pw->bos = slot->bos;
++			pw->bo_count = slot->bo_count;
++			INIT_WORK(&pw->work, vc_kona_put_bos_work);
++			queue_work(vc->put_wq, &pw->work);
++		} else {
++			for (i = 0; i < slot->bo_count; i++) {
++				if (slot->bos[i])
++					drm_gem_object_put(slot->bos[i]);
++			}
++			kvfree(slot->bos);
+ 		}
+-		kvfree(slot->bos);
+ 		slot->bos = NULL;
+ 		slot->bo_count = 0;
+ 	}
+@@ -1790,7 +1871,54 @@ static int vc_kona_set_tiling_ioctl(struct drm_device *drm, void *data,
+ 	if (!obj)
+ 		return -ENOENT;
+ 
++	/*
++	 * GBM creates the scanout BO with the linear size but labels it
++	 * VC4_T_TILED; gallium then renders with tiled addressing past
++	 * the end of the allocation, which can fault the V3D job in
++	 * firmware (its seqno then never completes and clients wait
++	 * forever). Grow undersized tiled BOs (scanout-sized, i.e.
++	 * >= 1 MiB and not tile-aligned) to a tiled-safe size. This runs
++	 * before userspace maps or renders into the BO.
++	 */
++	if (args->modifier == DRM_FORMAT_MOD_BROADCOM_VC4_T_TILED &&
++	    obj->size >= 1024 * 1024 && (obj->size % (64 * 64 * 4)) != 0) {
++		struct vc_kona_bo *bo = to_vc_kona_bo(obj);
++		struct drm_gem_dma_object *dma_obj = &bo->base;
++		size_t tiles = DIV_ROUND_UP(obj->size, (size_t)(64 * 64 * 4));
++		size_t old_size = obj->size;
++		size_t need = (tiles + DIV_ROUND_UP(tiles, (size_t)8) + 16)*
++			      (64 * 64 * 4);
++		dma_addr_t new_dma;
++		void *new_vaddr;
++
++		new_vaddr = dma_alloc_coherent(drm->dev, need, &new_dma,
++					       GFP_KERNEL);
++		if (!new_vaddr) {
++			dev_warn(drm->dev,
++				 "set_tiling: BO pad alloc %zu failed\n", need);
++		} else {
++			memset(new_vaddr, 0, need);
++			dma_free_coherent(drm->dev, old_size, dma_obj->vaddr,
++					  dma_obj->dma_addr);
++			dma_obj->vaddr = new_vaddr;
++			dma_obj->dma_addr = new_dma;
++			obj->size = need;
++			bo->vc_umem_hdl = 0;
++			bo->wfc_stream = 0;
++			bo->wfc_shown_seqno = 0;
++			bo->wfc_shown_epoch = 0;
++			bo->wfc_shown_fmt = 0;
++			bo->wfc_shown_pitch = 0;
++			dev_info(drm->dev,
++				 "set_tiling: padded tiled BO handle=%u %zu -> %zu bytes\n",
++				 args->handle, old_size, need);
++		}
++	}
++
+ 	to_vc_kona_bo(obj)->modifier = args->modifier;
++	dev_info_ratelimited(drm->dev,
++			     "set_tiling handle=%u modifier=0x%llx size=%zu\n",
++			     args->handle, (u64)args->modifier, obj->size);
+ 	drm_gem_object_put(obj);
+ 	return 0;
+ }
+@@ -1842,8 +1970,12 @@ static int vc_kona_wait_seqno_ioctl(struct drm_device *drm, void *data,
+ 
+ 	timeout = args->timeout_ns ?
+ 		  nsecs_to_jiffies(min_t(u64, args->timeout_ns, 5ULL * NSEC_PER_SEC)) :
+-		  0;
++		  msecs_to_jiffies(5000); /* never wait forever: a wedged firmware
++		  * job must not pin clients in D-state */
++	{ ktime_t _t0 = ktime_get();
+ 	ret = dma_fence_wait_timeout(fence, true, timeout);
++	atomic64_add((long long)ktime_to_us(ktime_sub(ktime_get(), _t0)), &vc->tm_waitseq_us);
++	atomic64_inc(&vc->tm_waitseq_n); }
+ 	dma_fence_put(fence);
+ 	if (ret == 0)
+ 		return -ETIME;
+@@ -1880,8 +2012,12 @@ static int vc_kona_wait_bo_ioctl(struct drm_device *drm, void *data,
+ 
+ 	timeout = args->timeout_ns ?
+ 		  nsecs_to_jiffies(min_t(u64, args->timeout_ns, 5ULL * NSEC_PER_SEC)) :
+-		  0;
++		  msecs_to_jiffies(5000); /* never wait forever: a wedged firmware
++		  * job must not pin clients in D-state */
++	{ ktime_t _t0 = ktime_get();
+ 	ret = dma_fence_wait_timeout(fence, true, timeout);
++	atomic64_add((long long)ktime_to_us(ktime_sub(ktime_get(), _t0)), &vc->tm_waitbo_us);
++	atomic64_inc(&vc->tm_waitbo_n); }
+ 	dma_fence_put(fence);
+ 	drm_gem_object_put(obj);
+ 	if (ret == 0)
+@@ -2110,6 +2246,8 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
+ 	struct drm_gem_dma_object *msaa_color_write = NULL;
+ 	struct drm_gem_dma_object *msaa_zs_write = NULL;
+ 	struct vc_kona_fmem fm;
++	ktime_t _t_entry;
++	ktime_t _t_build;
+ 	u32 bo_index[2] = { ~0U, ~0U };
+ 	u32 shader_state_count = 0;
+ 	u32 bin_tiles_x = 0, bin_tiles_y = 0;
+@@ -2122,6 +2260,7 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
+ 	unsigned int i;
+ 	int ret = 0;
+ 
++	_t_entry = ktime_get();
+ 	if (args->bin_cl_size > (512 * 1024) ||
+ 	    args->shader_rec_size > (1024 * 1024) ||
+ 	    args->uniforms_size > (1024 * 1024) ||
+@@ -2283,7 +2422,9 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
+ 		oversized_exec = (sr_aligned + args->uniforms_size) >
+ 				 VC_KONA_EXEC_SLOT_SIZE;
+ 		if (oversized_exec) {
++			ktime_t _t0 = ktime_get();
+ 			flush_workqueue(vc->retire_wq);
++			atomic64_add((long long)ktime_to_us(ktime_sub(ktime_get(), _t0)), &vc->tm_flush_us);
+ 			slot_idx = 0;
+ 			slot = &vc->slots[0];
+ 			slot_exec_vaddr = vc->exec_vaddr;
+@@ -2292,7 +2433,25 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
+ 			slot_idx = vc->slot_head % VC_KONA_EXEC_SLOTS;
+ 			vc->slot_head++;
+ 			slot = &vc->slots[slot_idx];
+-			wait_for_completion(&slot->retired);
++			ktime_t _t0 = ktime_get();
++			bool _expired;
++			_expired = !wait_for_completion_timeout(&slot->retired,
++					msecs_to_jiffies(3000));
++			atomic64_add((long long)ktime_to_us(ktime_sub(ktime_get(), _t0)), &vc->tm_slot_us);
++			if (_expired) {
++				dev_warn_ratelimited(drm->dev,
++					"submit slot %u retire timeout (seq=%llu), dropping job\n",
++					slot_idx, (unsigned long long)seqno);
++				WRITE_ONCE(vc->finished_seqno, seqno);
++				if (out_sync) {
++					struct dma_fence *stub = dma_fence_get_stub();
++					drm_syncobj_replace_fence(out_sync, stub);
++					dma_fence_put(stub);
++				}
++				mutex_unlock(&vc->submit_mutex);
++				ret = -ETIMEDOUT;
++				goto out_free;
++			}
+ 			slot_exec_vaddr = (u8 *)vc->exec_vaddr +
+ 					  (size_t)slot_idx * VC_KONA_EXEC_SLOT_SIZE;
+ 			slot_exec_dma = vc->exec_dma +
+@@ -2303,6 +2462,7 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
+ 		uniforms_dma = shader_rec_dma + sr_aligned;
+ 		sr_pos_dma = shader_rec_dma;
+ 
++		_t_build = ktime_get();
+ 		vc_fmem_init(&fm, vc->khrn_fmem_buf);
+ 
+ 		/* 1. Build validated & relocated Binning Command List (BCL) */
+@@ -2646,10 +2806,15 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
+ 				wmb();
+ 
+ 				mutex_lock(&vc->khst_tx_mutex);
++				atomic64_add((long long)ktime_to_us(ktime_sub(ktime_get(), _t_build)), &vc->tm_build_us);
++				ktime_t _t0 = ktime_get();
++				ktime_t _t1;
+ 				kh_ret = vc_khrn_unmem_transmit_locked(vc,
+ 								       fm.buf, front_len,
+ 								       fm.buf + VC_KHRN_FMEM_SIZE - back_len,
+ 								       back_len, &upload_id);
++				_t1 = ktime_get();
++				atomic64_add((long long)ktime_to_us(ktime_sub(_t1, _t0)), &vc->tm_xmit_us);
+ 				if (!kh_ret) {
+ 					kh_ret = vc_khrn_submit_bin_render_locked(vc,
+ 										  KHRN_REQ_TASK_BIN,
+@@ -2672,6 +2837,7 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
+ 					if (!kh_ret)
+ 						vc->khrn_last_render_id = render_id;
+ 				}
++				atomic64_add((long long)ktime_to_us(ktime_sub(ktime_get(), _t1)), &vc->tm_send_us);
+ 				mutex_unlock(&vc->khst_tx_mutex);
+ 
+ 				if (kh_ret) {
+@@ -2747,9 +2913,15 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
+ 
+ 						queue_work(vc->retire_wq, &slot->retire_work);
+ 						if (oversized_exec)
+-							wait_for_completion(&slot->retired);
++							if (!wait_for_completion_timeout(&slot->retired,
++								msecs_to_jiffies(3000)))
++								dev_warn_ratelimited(drm->dev,
++									"submit oversized retire timeout (seq=%llu)\n",
++									(unsigned long long)seqno);
+ 					} else {
++						{ ktime_t _t0 = ktime_get();
+ 						vc_khrn_wait(vc, render_id);
++						atomic64_add((long long)ktime_to_us(ktime_sub(ktime_get(), _t0)), &vc->tm_syncwait_us); }
+ 						WRITE_ONCE(vc->finished_seqno, seqno);
+ 						WRITE_ONCE(vc->finished_render_id, render_id);
+ 						if (out_sync) {
+@@ -2782,6 +2954,28 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
+ 			dma_fence_put(stub);
+ 		}
+ 	}
++	{
++		s64 n = atomic64_inc_return(&vc->tm_submits);
++		if ((n & 15) == 0) {
++			s64 _ni = atomic64_read(&vc->tm_ioctls);
++			s64 _wsn = atomic64_read(&vc->tm_waitseq_n);
++			s64 _wbn = atomic64_read(&vc->tm_waitbo_n);
++			dev_info_ratelimited(drm->dev,
++				"submit timing x%lld avg us: slot=%lld xmit=%lld send=%lld syncwait=%lld flush=%lld build=%lld total=%lld waitseq=%lld/%lld waitbo=%lld/%lld\n",
++				(long long)n,
++				(long long)((u32)atomic64_read(&vc->tm_slot_us) / (u32)n),
++				(long long)((u32)atomic64_read(&vc->tm_xmit_us) / (u32)n),
++				(long long)((u32)atomic64_read(&vc->tm_send_us) / (u32)n),
++				(long long)((u32)atomic64_read(&vc->tm_syncwait_us) / (u32)n),
++				(long long)((u32)atomic64_read(&vc->tm_flush_us) / (u32)n),
++				(long long)((u32)atomic64_read(&vc->tm_build_us) / (u32)n),
++				(long long)((u32)atomic64_read(&vc->tm_total_us) / (u32)(_ni ?: 1)),
++				(long long)((u32)atomic64_read(&vc->tm_waitseq_us) / (u32)(_wsn ?: 1)),
++				(long long)_wsn,
++				(long long)((u32)atomic64_read(&vc->tm_waitbo_us) / (u32)(_wbn ?: 1)),
++				(long long)_wbn);
++		}
++	}
+ 	mutex_unlock(&vc->submit_mutex);
+ 
+ 	if (ret)
+@@ -2804,6 +2998,8 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
+ 	kvfree(handles);
+ 	if (out_sync)
+ 		drm_syncobj_put(out_sync);
++	atomic64_add((long long)ktime_to_us(ktime_sub(ktime_get(), _t_entry)), &vc->tm_total_us);
++	atomic64_inc(&vc->tm_ioctls);
+ 	return ret;
+ }
+ 
+@@ -2906,6 +3102,30 @@ static const struct drm_connector_funcs vc_kona_conn_funcs = {
+ 	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+ };
+ 
++/*
++ * Send a stored pending vblank event (vc4 pattern): the event is taken
++ * in atomic_flush with a vblank reference, and delivered here from the
++ * vblank tick with drm_crtc_send_vblank_event(), which stamps it with
++ * the sequence of the tick that actually displays the flip -- exactly
++ * the sequence modesetting's Present target MSC expects.
++ */
++static void vc_kona_send_pending_vblank(struct vc_kona_drm *vc)
++{
++	struct drm_pending_vblank_event *e;
++
++	spin_lock_irq(&vc->crtc.dev->event_lock);
++	e = vc->pending_event;
++	vc->pending_event = NULL;
++	if (e) {
++		drm_crtc_send_vblank_event(&vc->crtc, e);
++		drm_crtc_vblank_put(&vc->crtc);
++		dev_info_ratelimited(vc->drm.dev,
++			"sent pending vblank event seq=%llu\n",
++			(unsigned long long)drm_crtc_vblank_count(&vc->crtc));
++	}
++	spin_unlock_irq(&vc->crtc.dev->event_lock);
++}
++
+ static enum hrtimer_restart vc_kona_vblank_timer_cb(struct hrtimer *timer)
+ {
+ 	struct vc_kona_drm *vc = container_of(timer, struct vc_kona_drm,
+@@ -2915,6 +3135,7 @@ static enum hrtimer_restart vc_kona_vblank_timer_cb(struct hrtimer *timer)
+ 		return HRTIMER_NORESTART;
+ 
+ 	drm_crtc_handle_vblank(&vc->crtc);
++	vc_kona_send_pending_vblank(vc);
+ 	hrtimer_forward_now(timer, ns_to_ktime(VC_KONA_VBLANK_PERIOD_NS));
+ 	return HRTIMER_RESTART;
+ }
+@@ -2960,6 +3181,8 @@ static void vc_kona_crtc_atomic_disable(struct drm_crtc *crtc,
+ {
+ 	struct vc_kona_drm *vc = to_vc_kona(crtc->dev);
+ 
++	/* Deliver any pending vblank event before disabling (vc4 pattern). */
++	vc_kona_send_pending_vblank(vc);
+ 	if (vc_kona_enable_vblank)
+ 		drm_crtc_vblank_off(crtc);
+ 
+@@ -3044,6 +3267,78 @@ static void vc_kona_blit_rgb565_to_xrgb(void __iomem *dst_io, const void *src,
+ 	}
+ }
+ 
++/*
++ * Copy a VC4_T_TILED image (64x64 texel tiles, row-major tile order,
++ * row-major texels inside a tile) into a linear width*cpp pitch buffer.
++ * Reads are clamped to src_size: GBM creates the scanout BO with the
++ * linear size while labelling it T_TILED, so trailing edge tiles may
++ * lie outside the allocation.
++ */
++static void vc_kona_detile_copy(void *dst, const void *src, size_t src_size,
++				u32 width, u32 height, u32 cpp)
++{
++	/*
++	 * Broadcom VC4 "T" format (DRM_FORMAT_MOD_BROADCOM_VC4_T_TILED),
++	 * 32bpp geometry per drm_fourcc.h:
++	 *  - 64B utiles: 4x4 px raster grid
++	 *  - 1k subtiles: 4x4 raster grid of utiles (16x16 px)
++	 *  - 4k tiles: 2x2 grid of subtiles (32x32 px), order per
++	 *    Mesa vc4_tiling.c stile maps (see below)
++	 *  - tile rows serpentine: even L-to-R, odd R-to-L
++	 */
++	u32 tile_cols = DIV_ROUND_UP(width, 32);
++	size_t tile_bytes = (size_t)32 * 32 * cpp;
++	u32 x, y;
++
++	if (cpp != 4) {
++		/* Only 32bpp scanout uses T_TILED here. */
++		size_t n = (size_t)width * height * cpp;
++
++		if (n > src_size)
++			n = src_size;
++		memcpy(dst, src, n);
++		return;
++	}
++
++	for (y = 0; y < height; y++) {
++		u32 ty = y >> 5;
++		u32 sy = (y >> 4) & 1;
++		u32 uy = (y >> 2) & 3;
++		u32 py = y & 3;
++
++		for (x = 0; x < width; x++) {
++			u32 tx = x >> 5;
++			u32 ti = (ty & 1) ? (tile_cols - 1 - tx) : tx;
++			u32 sx = (x >> 4) & 1;
++			u32 ux = (x >> 2) & 3;
++			u32 px = x & 3;
++			u32 sp;
++			size_t off;
++
++			/* Subtile order per Mesa vc4_tiling.c t_utile_address():
++			 * stile_index = (stile_y << 1) | stile_x.
++			 */
++			{
++				static const u32 even_stile_map[4] = {0, 3, 1, 2};
++				static const u32 odd_stile_map[4] = {2, 1, 3, 0};
++				u32 stile_index = (sy << 1) | sx;
++
++				sp = (ty & 1) ? odd_stile_map[stile_index] :
++					even_stile_map[stile_index];
++			}
++
++			off = (((size_t)ty * tile_cols + ti) * tile_bytes) +
++				(((size_t)sp * 16 + (uy * 4 + ux)) * 16 +
++				 (py * 4 + px)) * cpp;
++
++			if (off + cpp <= src_size)
++				memcpy((u8 *)dst +
++					((size_t)y * width + x) * cpp,
++					(const u8 *)src + off, cpp);
++		}
++	}
++}
++
+ static void vc_kona_flush_wfc(struct vc_kona_drm *vc, struct drm_crtc *crtc)
+ {
+ 	struct drm_plane *ordered[VC_KONA_NUM_PLANES] = {};
+@@ -3079,6 +3374,15 @@ static void vc_kona_flush_wfc(struct vc_kona_drm *vc, struct drm_crtc *crtc)
+ 
+ 	mutex_lock(&vc->wfc_mutex);
+ 	scene.commit_count = ++vc->wfc_commit_count;
++	{
++		u32 _np = 0, _i;
++
++		for (_i = 0; _i < VC_KONA_NUM_PLANES; _i++)
++			if (ordered[_i])
++				_np++;
++		dev_info_ratelimited(vc->drm.dev,
++			"flush_wfc commit=%u planes=%u ev=%d\n", scene.commit_count, _np, (crtc && crtc->state && crtc->state->event) ? 1 : 0);
++	}
+ 
+ 	for (z = 0; z < VC_KONA_NUM_PLANES; z++) {
+ 		struct drm_plane_state *ps;
+@@ -3101,12 +3405,27 @@ static void vc_kona_flush_wfc(struct vc_kona_drm *vc, struct drm_crtc *crtc)
+ 		ps = plane->state;
+ 		fb = ps->fb;
+ 		gem = drm_fb_dma_get_gem_obj(fb, 0);
+-		if (!gem || !fb->format)
++		if (!gem || !fb->format) {
++			dev_warn_ratelimited(vc->drm.dev,
++				"flush_wfc skip z=%u: gem=%p fmt=%p\n", z,
++				gem, fb ? fb->format : NULL);
+ 			continue;
++		}
+ 
+ 		khrn_fmt = vc_drm_fmt_to_khrn(fb->format->format, &has_alpha);
+-		if (!khrn_fmt)
++		if (!khrn_fmt) {
++			dev_warn_ratelimited(vc->drm.dev,
++				"flush_wfc skip z=%u: no khrn fmt for %p4cc\n", z,
++				&fb->format->format);
+ 			continue;
++		}
++
++		if (fb->modifier != DRM_FORMAT_MOD_LINEAR &&
++		    fb->modifier != DRM_FORMAT_MOD_INVALID) {
++			dev_warn_ratelimited(vc->drm.dev,
++				"WFCI scanout fb modifier=0x%llx (expected LINEAR); pitch-based stream may be scrambled\n",
++				(unsigned long long)fb->modifier);
++		}
+ 
+ 		bo = to_vc_kona_bo(&gem->base);
+ 
+@@ -3117,34 +3436,172 @@ static void vc_kona_flush_wfc(struct vc_kona_drm *vc, struct drm_crtc *crtc)
+ 		if (bo_fence) {
+ 			if (!dma_fence_is_signaled(bo_fence))
+ 				dma_fence_wait_timeout(bo_fence, false,
+-						       msecs_to_jiffies(200));
++						       msecs_to_jiffies(3000));
+ 			dma_fence_put(bo_fence);
+ 		}
+ 
++		/* Belt and braces: also wait for true GPU completion via
++		 * finished_seqno before reading the BO on the CPU.
++		 */
++		{
++			u64 want = READ_ONCE(bo->seqno);
++			int tries = 0;
++
++			while (want && READ_ONCE(vc->finished_seqno) < want &&
++				       tries < 3000) {
++				msleep(1);
++				tries++;
++			}
++			if (want && READ_ONCE(vc->finished_seqno) < want)
++				dev_warn_ratelimited(vc->drm.dev,
++					"flush_wfc: retire wait timeout seq=%llu finished=%llu after %dms\n",
++					(unsigned long long)want,
++					(unsigned long long)READ_ONCE(vc->finished_seqno),
++					tries);
++		}
++
+ 		if (!bo->vc_umem_hdl) {
+ 			bo->vc_umem_hdl = vc_khrn_umem_wrap(vc, (u32)gem->dma_addr,
+ 							    (u32)gem->base.size);
+-			if (!bo->vc_umem_hdl)
++			if (!bo->vc_umem_hdl) {
++				dev_warn_ratelimited(vc->drm.dev,
++					"flush_wfc skip z=%u: BO umem_wrap failed dma=%pad size=%zu mod=0x%llx\n",
++					z, &gem->dma_addr, gem->base.size,
++					(unsigned long long)bo->modifier);
+ 				continue;
++			}
+ 		}
+ 
+ 		if (!bo->wfc_stream) {
+ 			bo->wfc_stream = vc_wfc_stream_create_locked(vc);
+-			if (!bo->wfc_stream)
++			if (!bo->wfc_stream) {
++				dev_warn_ratelimited(vc->drm.dev,
++					"flush_wfc skip z=%u: stream create failed dma=%pad\n",
++					z, &gem->dma_addr);
+ 				continue;
++			}
+ 		}
+ 
+ 		{
+ 			u64 bo_seq = READ_ONCE(bo->seqno);
++			bool tiled = (bo->modifier ==
++				      DRM_FORMAT_MOD_BROADCOM_VC4_T_TILED);
+ 
+ 			stream_hdl = bo->wfc_stream;
+-			if (!bo_seq || bo->wfc_shown_epoch != vc->wfc_epoch ||
+-			    bo->wfc_shown_seqno != bo_seq ||
+-			    bo->wfc_shown_fmt != khrn_fmt ||
+-			    bo->wfc_shown_w != fb->width ||
+-			    bo->wfc_shown_h != fb->height ||
+-			    bo->wfc_shown_pitch != fb->pitches[0] ||
+-			    bo->wfc_shown_off != fb->offsets[0]) {
++			dev_info_ratelimited(vc->drm.dev,
++				"flush_wfc plane z=%u %ux%u mod=0x%llx seq=%llu tiled=%d stream=0x%x\n",
++				z, fb->width, fb->height,
++				(unsigned long long)fb->modifier,
++				(unsigned long long)bo_seq, tiled, stream_hdl);
++			bool use_shadow = false;
++
++			if (tiled) {
++				struct vc_kona_detile_shadow *sh =
++					&vc->detile_shadow[z];
++				u32 cpp = fb->format->cpp[0];
++				int ret;
++				size_t need = (size_t)fb->width * fb->height * cpp;
++				size_t src_avail = gem->base.size > fb->offsets[0] ?
++					gem->base.size - fb->offsets[0] : 0;
++
++				if (!sh->vaddr || sh->size < need) {
++					void *nv;
++					dma_addr_t nd;
++
++					nv = dma_alloc_coherent(vc->drm.dev, need, &nd,
++								GFP_KERNEL);
++					if (nv) {
++						if (sh->vaddr)
++							dma_free_coherent(vc->drm.dev,
++										sh->size,
++										sh->vaddr, sh->dma);
++						sh->vaddr = nv;
++						sh->dma = nd;
++						sh->size = need;
++						sh->umem_hdl = vc_khrn_umem_wrap(vc,
++									     (u32)nd, (u32)need);
++					} else {
++						dev_warn_ratelimited(vc->drm.dev,
++							"detile shadow alloc %zu failed\n", need);
++					}
++				}
++				if (sh->vaddr && !sh->umem_hdl) {
++					sh->umem_hdl = vc_khrn_umem_wrap(vc,
++									 (u32)sh->dma,
++									 (u32)sh->size);
++					if (sh->umem_hdl)
++						dev_info_ratelimited(vc->drm.dev,
++							"detile shadow umem=0x%x dma=%pad size=%zu\n",
++							sh->umem_hdl, &sh->dma, sh->size);
++				}
++				if (sh->vaddr && sh->umem_hdl) {
++					/*
++					 * V3D writes bypass the CPU L1 cache: our coherent mapping
++					 * may hold stale lines (e.g. zeros from the set_tiling
++					 * padding memset), and dma_sync_* is a no-op for coherent
++					 * devices. Force L1 out before reading the BO on the CPU
++					 * (Cortex-A9 L1 is write-through, so flush_range's clean
++					 * half has no dirty data to write back over GPU results).
++					 */
++					dma_sync_single_for_cpu(vc->drm.dev,
++								gem->dma_addr + fb->offsets[0],
++								src_avail, DMA_FROM_DEVICE);
++					dmac_flush_range(gem->vaddr + fb->offsets[0],
++								       (u8 *)gem->vaddr + fb->offsets[0] + src_avail);
++					vc_kona_detile_copy(sh->vaddr,
++							    gem->vaddr + fb->offsets[0],
++							    src_avail, fb->width,
++							    fb->height, cpp);
++					/* Push shadow contents out of the CPU caches for firmware DMA */
++					dmac_flush_range(sh->vaddr, (u8 *)sh->vaddr + need);
++					dma_sync_single_for_device(vc->drm.dev, sh->dma, need,
++								DMA_TO_DEVICE);
++					{
++						const u32 *sp = gem->vaddr + fb->offsets[0];
++						const u32 *dp = sh->vaddr;
++						size_t lim = min(src_avail, need) / 4;
++						size_t i, snz = 0, dnz = 0;
++						u32 first = 0;
++						for (i = 0; i < lim; i += 997) {
++							if (sp[i]) { snz++; if (!first) first = sp[i]; }
++							if (dp[i]) dnz++;
++						}
++						dev_info_ratelimited(vc->drm.dev,
++							"detile copy seq=%llu src_nz=%zu dst_nz=%zu first=0x%08x sh_dma=%pad gem_dma=%pad\n",
++							(unsigned long long)bo_seq, snz, dnz, first,
++							&sh->dma, &gem->dma_addr);
++					}
++					vc_khrn_umem_acquire(vc, sh->umem_hdl);
++					ret = vc_khrn_task_show(vc, stream_hdl, khrn_fmt,
++							    fb->width, fb->height,
++							    fb->width * cpp,
++							    sh->umem_hdl, 0, NULL);
++					if (ret)
++						dev_warn_ratelimited(vc->drm.dev,
++							"detile task_show ret=%d\n", ret);
++					use_shadow = !ret;
++					if (use_shadow) {
++						bo->wfc_shown_epoch = vc->wfc_epoch;
++						bo->wfc_shown_seqno = bo_seq;
++						bo->wfc_shown_fmt = khrn_fmt;
++						bo->wfc_shown_w = fb->width;
++						bo->wfc_shown_h = fb->height;
++					bo->wfc_shown_pitch = fb->width * cpp;
++					bo->wfc_shown_off = 0;
++						dev_info_once(vc->drm.dev,
++							      "detile show: umem=0x%x %ux%u pitch=%u src_avail=%zu\n",
++							      sh->umem_hdl, fb->width, fb->height,
++							      fb->width * cpp, src_avail);
++					}
++				}
++			}
++			if (!use_shadow && (!bo_seq || bo->wfc_shown_epoch != vc->wfc_epoch ||
++				   bo->wfc_shown_seqno != bo_seq ||
++				   bo->wfc_shown_fmt != khrn_fmt ||
++				   bo->wfc_shown_w != fb->width ||
++				   bo->wfc_shown_h != fb->height ||
++				   bo->wfc_shown_pitch != fb->pitches[0] ||
++				   bo->wfc_shown_off != fb->offsets[0])) {
+ 				vc_khrn_umem_acquire(vc, bo->vc_umem_hdl);
+ 				vc_khrn_task_show(vc, stream_hdl, khrn_fmt,
+ 						  fb->width, fb->height, fb->pitches[0],
+@@ -3305,10 +3762,24 @@ static void vc_kona_crtc_atomic_flush(struct drm_crtc *crtc,
+ 	}
+ 
+ 	if (crtc->state->event) {
+-		spin_lock_irq(&crtc->dev->event_lock);
+-		drm_crtc_send_vblank_event(crtc, crtc->state->event);
++		struct drm_pending_vblank_event *e = crtc->state->event;
++
+ 		crtc->state->event = NULL;
++		/* Flush any previous pending event first (rapid modesets). */
++		vc_kona_send_pending_vblank(vc);
++		dev_info_ratelimited(crtc->dev->dev,
++			"atomic_flush vblank event stored seq=%llu\n",
++			(unsigned long long)drm_crtc_vblank_count(crtc));
++		spin_lock_irq(&crtc->dev->event_lock);
++		vc->pending_event = e;
+ 		spin_unlock_irq(&crtc->dev->event_lock);
++		/*
++		 * Take a vblank reference for the stored event (released when the
++		 * timer tick sends it). If the core cannot provide one (e.g. in
++		 * modeset), send right away as a fallback.
++		 */
++		if (drm_crtc_vblank_get(crtc))
++			vc_kona_send_pending_vblank(vc);
+ 	}
+ }
+ 
+@@ -3359,6 +3830,22 @@ static const struct drm_plane_helper_funcs vc_kona_plane_helper_funcs = {
+ 	.atomic_update = vc_kona_plane_atomic_update,
+ };
+ 
++/*
++ * WFCI/HVS scanout on Kona is pitch-based linear only (see
++ * vc_kona_flush_wfc(): vc_khrn_task_show takes fmt/w/h/pitch).
++ * Accept LINEAR plus the legacy DRM_FORMAT_MOD_INVALID used by
++ * pre-modifier AddFB userspace (translated in vc_kona_fb_create).
++ * VC4 tiled modifiers are rejected here; the core otherwise
++ * rejects them silently (only drm_dbg_kms in
++ * drm_gem_fb_init_with_funcs() -> drm_any_plane_has_format()).
++ */
++static bool vc_kona_plane_format_mod_supported(struct drm_plane *plane,
++					       u32 format, u64 modifier)
++{
++	return modifier == DRM_FORMAT_MOD_LINEAR ||
++	       modifier == DRM_FORMAT_MOD_INVALID;
++}
++
+ static const struct drm_plane_funcs vc_kona_plane_funcs = {
+ 	.update_plane = drm_atomic_helper_update_plane,
+ 	.disable_plane = drm_atomic_helper_disable_plane,
+@@ -3366,6 +3853,7 @@ static const struct drm_plane_funcs vc_kona_plane_funcs = {
+ 	.reset = drm_atomic_helper_plane_reset,
+ 	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
+ 	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
++	.format_mod_supported = vc_kona_plane_format_mod_supported,
+ };
+ 
+ static const u32 vc_kona_formats[] = {
+@@ -3376,8 +3864,70 @@ static const u32 vc_kona_formats[] = {
+ 	DRM_FORMAT_RGB565,
+ };
+ 
++static const u64 vc_kona_plane_modifiers[] = {
++	DRM_FORMAT_MOD_LINEAR,
++	DRM_FORMAT_MOD_INVALID,
++};
++
++/*
++ * Wrapper around drm_gem_fb_create() that (a) translates the legacy
++ * DRM_FORMAT_MOD_INVALID modifier to LINEAR so pre-modifier AddFB
++ * userspace is not rejected, and (b) logs every failure with the
++ * format/modifier/pitch/BO size, which the core otherwise only
++ * reports via drm_dbg_kms (invisible in dmesg by default). This is
++ * what made Xorg modesetting fail with a bare
++ * "failed to add fb -22" and no kernel log.
++ */
++static struct drm_framebuffer *
++vc_kona_fb_create(struct drm_device *dev, struct drm_file *file_priv,
++		  const struct drm_mode_fb_cmd2 *mode_cmd)
++{
++	struct drm_mode_fb_cmd2 cmd = *mode_cmd;
++	struct drm_framebuffer *fb;
++
++	if (cmd.modifier[0] == DRM_FORMAT_MOD_INVALID)
++		cmd.modifier[0] = DRM_FORMAT_MOD_LINEAR;
++
++	/*
++	 * Mesa/glamor scanout BOs arrive as VC4_T_TILED (the userland
++	 * driver name is "vc4"). WFCI scanout here is pitch-linear, so
++	 * map the tiled modifiers to LINEAR and scan out linearly.
++	 * If Mesa rendered in tiled order the picture will be scrambled
++	 * -- that tells us a detiling copy (or tiled WFCI streams) is
++	 * needed instead. Log loudly either way.
++	 */
++	if (cmd.modifier[0] == DRM_FORMAT_MOD_BROADCOM_VC4_T_TILED) {
++		dev_warn_ratelimited(dev->dev,
++			"fb_create: mapping VC4 tiled modifier 0x%llx to LINEAR for %p4cc %ux%u pitch=%u handle=%u\n",
++			(u64)cmd.modifier[0], &cmd.pixel_format,
++			cmd.width, cmd.height, cmd.pitches[0], cmd.handles[0]);
++		cmd.modifier[0] = DRM_FORMAT_MOD_LINEAR;
++	}
++
++	fb = drm_gem_fb_create(dev, file_priv, &cmd);
++	if (IS_ERR(fb)) {
++		struct drm_gem_object *obj;
++		u64 bo_modifier = DRM_FORMAT_MOD_INVALID;
++		size_t bo_size = 0;
++
++		obj = drm_gem_object_lookup(file_priv, cmd.handles[0]);
++		if (obj) {
++			bo_modifier = to_vc_kona_bo(obj)->modifier;
++			bo_size = obj->size;
++			drm_gem_object_put(obj);
++		}
++		dev_err_ratelimited(dev->dev,
++			"fb_create failed (%ld): fmt=%p4cc modifier=0x%llx bo_modifier=0x%llx %ux%u handle0=%u pitch0=%u off0=%u bo_size=%zu\n",
++			PTR_ERR(fb), &cmd.pixel_format,
++			(u64)mode_cmd->modifier[0], bo_modifier,
++			cmd.width, cmd.height, cmd.handles[0],
++			cmd.pitches[0], cmd.offsets[0], bo_size);
++	}
++	return fb;
++}
++
+ static const struct drm_mode_config_funcs vc_kona_mode_config_funcs = {
+-	.fb_create = drm_gem_fb_create,
++	.fb_create = vc_kona_fb_create,
+ 	.atomic_check = drm_atomic_helper_check,
+ 	.atomic_commit = drm_atomic_helper_commit,
+ };
+@@ -3443,6 +3993,13 @@ static int vc_kona_drm_probe(struct platform_device *pdev)
+ 	if (!vc->retire_wq)
+ 		return -ENOMEM;
+ 
++	vc->put_wq = alloc_ordered_workqueue("vc-kona-put", WQ_HIGHPRI);
++	if (!vc->put_wq) {
++		destroy_workqueue(vc->retire_wq);
++		vc->retire_wq = NULL;
++		return -ENOMEM;
++	}
++
+ 	for (i = 0; i < VC_KONA_EXEC_SLOTS; i++) {
+ 		vc->slots[i].vc = vc;
+ 		INIT_WORK(&vc->slots[i].retire_work, vc_kona_retire_work);
+@@ -3500,7 +4057,7 @@ static int vc_kona_drm_probe(struct platform_device *pdev)
+ 					       &vc_kona_plane_funcs,
+ 					       vc_kona_formats,
+ 					       ARRAY_SIZE(vc_kona_formats),
+-					       NULL, ptype, NULL);
++					       vc_kona_plane_modifiers, ptype, NULL);
+ 		if (ret)
+ 			goto err_vchiq;
+ 
+@@ -3580,6 +4137,8 @@ static int vc_kona_drm_probe(struct platform_device *pdev)
+ 	}
+ err_wq:
+ 	destroy_workqueue(vc->retire_wq);
++	if (vc->put_wq)
++		destroy_workqueue(vc->put_wq);
+ 	return ret;
+ }
+ 
+@@ -3593,6 +4152,8 @@ static void vc_kona_drm_remove(struct platform_device *pdev)
+ 	drm_atomic_helper_shutdown(&vc->drm);
+ 	flush_workqueue(vc->retire_wq);
+ 	destroy_workqueue(vc->retire_wq);
++	flush_workqueue(vc->put_wq);
++	destroy_workqueue(vc->put_wq);
+ 
+ 	vc_wfc_shutdown(vc);
+ 
+diff --git a/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_arm.c b/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_arm.c
+index cc5066d..8697630 100644
+--- a/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_arm.c
++++ b/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_arm.c
+@@ -25,6 +25,7 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/rcupdate.h>
+ #include <linux/delay.h>
++#include <linux/jiffies.h>
+ #include <linux/slab.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+@@ -1182,6 +1183,7 @@ vchiq_bulk_transmit(struct vchiq_instance *instance, unsigned int handle, const
+ 		    unsigned int size, void *userdata, enum vchiq_bulk_mode mode)
+ {
+ 	int ret;
++	unsigned long deadline = jiffies + msecs_to_jiffies(10000);
+ 
+ 	while (1) {
+ 		switch (mode) {
+@@ -1203,11 +1205,26 @@ vchiq_bulk_transmit(struct vchiq_instance *instance, unsigned int handle, const
+ 		/*
+ 		 * vchiq_*_bulk_transfer() may return -EAGAIN, so we need
+ 		 * to implement a retry mechanism since this function is
+-		 * supposed to block until queued
++		 * supposed to block until queued. Bound the retry: a
++		 * pending fatal signal or a 10s deadline must end it
++		 * instead of spinning in kernel forever (-EAGAIN is meant
++		 * to be retried after returning to user context).
+ 		 */
+ 		if (ret != -EAGAIN)
+ 			break;
+ 
++		if (fatal_signal_pending(current)) {
++			ret = -EINTR;
++			break;
++		}
++		if (time_after(jiffies, deadline)) {
++			dev_err_ratelimited(instance->state->dev,
++					    "vchiq bulk transmit timed out (handle %u, size %u)\n",
++					    handle, size);
++			ret = -ETIMEDOUT;
++			break;
++		}
++
+ 		msleep(1);
+ 	}
+ 
+@@ -1220,6 +1237,7 @@ int vchiq_bulk_receive(struct vchiq_instance *instance, unsigned int handle,
+ 		       enum vchiq_bulk_mode mode)
+ {
+ 	int ret;
++	unsigned long deadline = jiffies + msecs_to_jiffies(10000);
+ 
+ 	while (1) {
+ 		switch (mode) {
+@@ -1241,11 +1259,26 @@ int vchiq_bulk_receive(struct vchiq_instance *instance, unsigned int handle,
+ 		/*
+ 		 * vchiq_*_bulk_transfer() may return -EAGAIN, so we need
+ 		 * to implement a retry mechanism since this function is
+-		 * supposed to block until queued
++		 * supposed to block until queued. Bound the retry: a
++		 * pending fatal signal or a 10s deadline must end it
++		 * instead of spinning in kernel forever (-EAGAIN is meant
++		 * to be retried after returning to user context).
+ 		 */
+ 		if (ret != -EAGAIN)
+ 			break;
+ 
++		if (fatal_signal_pending(current)) {
++			ret = -EINTR;
++			break;
++		}
++		if (time_after(jiffies, deadline)) {
++			dev_err_ratelimited(instance->state->dev,
++					    "vchiq bulk receive timed out (handle %u, size %u)\n",
++					    handle, size);
++			ret = -ETIMEDOUT;
++			break;
++		}
++
+ 		msleep(1);
+ 	}
+ 
+diff --git a/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_core.c b/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_core.c
+index b99fce7..eebe960 100644
+--- a/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_core.c
++++ b/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_core.c
+@@ -8,6 +8,7 @@
+ #include <linux/kthread.h>
+ #include <linux/wait.h>
+ #include <linux/delay.h>
++#include <linux/jiffies.h>
+ #include <linux/slab.h>
+ #include <linux/kref.h>
+ #include <linux/rcupdate.h>
+@@ -2774,11 +2775,23 @@ vchiq_bulk_xfer_queue_msg_interruptible(struct vchiq_service *service,
+ 		return -EAGAIN;
+ 
+ 	if (queue->local_insert == queue->remove + VCHIQ_NUM_SERVICE_BULKS) {
++		unsigned long deadline = jiffies + msecs_to_jiffies(10000);
++
+ 		VCHIQ_SERVICE_STATS_INC(service, bulk_stalls);
+ 		do {
++			long wait_ret;
++
+ 			mutex_unlock(&service->bulk_mutex);
+-			if (wait_for_completion_interruptible(&service->bulk_remove_event))
++			wait_ret = wait_for_completion_interruptible_timeout(
++				&service->bulk_remove_event, msecs_to_jiffies(100));
++			if (wait_ret < 0)
+ 				return -EAGAIN;
++			if (!wait_ret && time_after(jiffies, deadline)) {
++				dev_err_ratelimited(state->dev,
++						    "core: bulk queue full timeout (service %d)\n",
++						    state->id);
++				return -ETIMEDOUT;
++			}
+ 			if (mutex_lock_killable(&service->bulk_mutex))
+ 				return -EAGAIN;
+ 		} while (queue->local_insert == queue->remove +
+@@ -2854,13 +2867,39 @@ vchiq_bulk_xfer_queue_msg_interruptible(struct vchiq_service *service,
+ 		state->id, service->localport, dir_char, queue->local_insert,
+ 		queue->remote_insert, queue->process);
+ 
+-        if (bulk_waiter) {
+-                bulk_waiter->bulk = bulk;
+-                if (wait_for_completion_interruptible(&bulk_waiter->event))
+-                        status = -EAGAIN;
+-                else if (bulk_waiter->actual == VCHIQ_BULK_ACTUAL_ABORTED)
+-                        status = -EINVAL;
+-        }
++	if (bulk_waiter) {
++		unsigned long deadline = jiffies + msecs_to_jiffies(10000);
++		long wait_ret = 0;
++
++		bulk_waiter->bulk = bulk;
++		do {
++			wait_ret = wait_for_completion_interruptible_timeout(
++				&bulk_waiter->event, msecs_to_jiffies(1000));
++			if (wait_ret)
++				break;
++		} while (!time_after(jiffies, deadline));
++
++		if (wait_ret < 0) {
++			status = -EAGAIN;
++		} else if (!wait_ret) {
++			/*
++			 * Firmware never completed this bulk. Detach the
++			 * waiter under bulk_waiter_spinlock (same pattern as
++			 * vchiq_blocking_bulk_transfer) so the completer can
++			 * no longer touch the waiter once we return, then fail
++			 * instead of sleeping forever.
++			 */
++			spin_lock(&state->bulk_waiter_spinlock);
++			bulk->userdata = NULL;
++			spin_unlock(&state->bulk_waiter_spinlock);
++			dev_err_ratelimited(state->dev,
++					    "core: bulk %c transfer timed out (service %d, size %d)\n",
++					    dir_char, state->id, size);
++			status = -ETIMEDOUT;
++		} else if (bulk_waiter->actual == VCHIQ_BULK_ACTUAL_ABORTED) {
++			status = -EINVAL;
++		}
++	}
+ 
+ 	return status;
+ 
+@@ -3369,6 +3408,7 @@ int vchiq_queue_kernel_message(struct vchiq_instance *instance, unsigned int han
+ 			       unsigned int size)
+ {
+ 	int status;
++	int tries = 0;
+ 
+ 	while (1) {
+ 		status = vchiq_queue_message(instance, handle, memcpy_copy_callback,
+@@ -3382,6 +3422,11 @@ int vchiq_queue_kernel_message(struct vchiq_instance *instance, unsigned int han
+ 		if (status != -EAGAIN)
+ 			break;
+ 
++		/* Kona firmware may stall vchiq queues indefinitely;
++		 * bound the retry so callers never sleep here forever. */
++		if (++tries > 3000)
++			return -ETIMEDOUT;
++
+ 		msleep(1);
+ 	}
+ 
+diff --git a/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_cfg.h b/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_cfg.h
+index a16d029..9f193c0 100644
+--- a/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_cfg.h
++++ b/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_cfg.h
+@@ -28,7 +28,7 @@
+ #define VCHIQ_MAX_SLOTS_PER_SIDE 64
+ 
+ #define VCHIQ_NUM_CURRENT_BULKS        32
+-#define VCHIQ_NUM_SERVICE_BULKS        4
++#define VCHIQ_NUM_SERVICE_BULKS        16
+ 
+ #ifndef VCHIQ_ENABLE_DEBUG
+ #define VCHIQ_ENABLE_DEBUG             1

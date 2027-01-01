@@ -960,7 +960,7 @@
  
  		bo = to_vc_kona_bo(&gem->base);
  
-@@ -3117,34 +3595,172 @@
+@@ -3117,34 +3595,178 @@
  		if (bo_fence) {
  			if (!dma_fence_is_signaled(bo_fence))
  				dma_fence_wait_timeout(bo_fence, false,
@@ -1140,10 +1140,16 @@
 +			 * task_show is one RPC per commit; commits are flip/modeset-
 +			 * rate, not per-submit. */
 +			if (!use_shadow) {
++				if (bo->wfc_shown_fmt != khrn_fmt)
++					dev_info_ratelimited(vc->drm.dev,
++						"showfmt fmt=%p4cc khrn=0x%x %ux%u pitch=%u mod=0x%llx\n",
++						&fb->format->format, khrn_fmt, fb->width,
++						fb->height, fb->pitches[0],
++						(unsigned long long)fb->modifier);
  				vc_khrn_umem_acquire(vc, bo->vc_umem_hdl);
  				vc_khrn_task_show(vc, stream_hdl, khrn_fmt,
  						  fb->width, fb->height, fb->pitches[0],
-@@ -3305,10 +3921,24 @@
+@@ -3305,10 +3927,24 @@
  	}
  
  	if (crtc->state->event) {
@@ -1170,7 +1176,7 @@
  	}
  }
  
-@@ -3359,6 +3989,22 @@
+@@ -3359,6 +3995,22 @@
  	.atomic_update = vc_kona_plane_atomic_update,
  };
  
@@ -1193,7 +1199,7 @@
  static const struct drm_plane_funcs vc_kona_plane_funcs = {
  	.update_plane = drm_atomic_helper_update_plane,
  	.disable_plane = drm_atomic_helper_disable_plane,
-@@ -3366,18 +4012,81 @@
+@@ -3366,18 +4018,86 @@
  	.reset = drm_atomic_helper_plane_reset,
  	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
  	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
@@ -1269,6 +1275,11 @@
 +			cmd.width, cmd.height, cmd.handles[0],
 +			cmd.pitches[0], cmd.offsets[0], bo_size);
 +	}
++	if (!IS_ERR(fb))
++		dev_info_ratelimited(dev->dev,
++			"fb_create ok fmt=%p4cc %ux%u mod=0x%llx pitch=%u\n",
++			&cmd.pixel_format, cmd.width, cmd.height,
++			(u64)cmd.modifier[0], cmd.pitches[0]);
 +	return fb;
 +}
 +
@@ -1278,7 +1289,7 @@
  	.atomic_check = drm_atomic_helper_check,
  	.atomic_commit = drm_atomic_helper_commit,
  };
-@@ -3443,6 +4152,13 @@
+@@ -3443,6 +4163,13 @@
  	if (!vc->retire_wq)
  		return -ENOMEM;
  
@@ -1292,7 +1303,7 @@
  	for (i = 0; i < VC_KONA_EXEC_SLOTS; i++) {
  		vc->slots[i].vc = vc;
  		INIT_WORK(&vc->slots[i].retire_work, vc_kona_retire_work);
-@@ -3500,7 +4216,7 @@
+@@ -3500,7 +4227,7 @@
  					       &vc_kona_plane_funcs,
  					       vc_kona_formats,
  					       ARRAY_SIZE(vc_kona_formats),
@@ -1301,7 +1312,7 @@
  		if (ret)
  			goto err_vchiq;
  
-@@ -3580,6 +4296,8 @@
+@@ -3580,6 +4307,8 @@
  	}
  err_wq:
  	destroy_workqueue(vc->retire_wq);
@@ -1310,7 +1321,7 @@
  	return ret;
  }
  
-@@ -3593,6 +4311,8 @@
+@@ -3593,6 +4322,8 @@
  	drm_atomic_helper_shutdown(&vc->drm);
  	flush_workqueue(vc->retire_wq);
  	destroy_workqueue(vc->retire_wq);

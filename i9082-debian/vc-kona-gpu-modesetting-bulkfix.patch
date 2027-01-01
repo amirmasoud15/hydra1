@@ -1,5 +1,5 @@
 diff --git a/drivers/gpu/drm/broadcom/vc_kona_drm.c b/drivers/gpu/drm/broadcom/vc_kona_drm.c
-index 89fe91f..880ac5a 100644
+index 89fe91f..d952db4 100644
 --- a/drivers/gpu/drm/broadcom/vc_kona_drm.c
 +++ b/drivers/gpu/drm/broadcom/vc_kona_drm.c
 @@ -33,6 +33,7 @@
@@ -159,7 +159,7 @@ index 89fe91f..880ac5a 100644
  	vchiq_release_service(vc->vchiq_inst, vc->khst_svc);
  	return ret;
  }
-@@ -1513,6 +1579,32 @@ static struct dma_fence *vc_kona_fence_create(struct vc_kona_drm *vc, u64 seqno)
+@@ -1513,17 +1579,63 @@ static struct dma_fence *vc_kona_fence_create(struct vc_kona_drm *vc, u64 seqno)
  	return &f->base;
  }
  
@@ -192,7 +192,30 @@ index 89fe91f..880ac5a 100644
  static void vc_kona_retire_work(struct work_struct *work)
  {
  	struct vc_kona_job_slot *slot =
-@@ -1524,6 +1616,7 @@ static void vc_kona_retire_work(struct work_struct *work)
+ 		container_of(work, struct vc_kona_job_slot, retire_work);
+ 	struct vc_kona_drm *vc = slot->vc;
++	struct dma_fence *fence = NULL;
++	unsigned long flags;
+ 	int kh_ret;
+ 	u32 i;
+ 
++	/*
++	 * Signal fence BEFORE khrn_wait (r9 behaviour restored in r16):
++	 * signalling after the wait (r15) hung the whole phone -- BO frees
++	 * wait on bo->last_fence (see vc_kona_put_bos_work comment) and
++	 * late signalling deadlocks that chain. Detile pacing is instead
++	 * done in vc_kona_flush_wfc() by waiting on finished_seqno.
++	 */
++	spin_lock_irqsave(&vc->fence_lock, flags);
++	fence = slot->fence;
++	slot->fence = NULL;
++	spin_unlock_irqrestore(&vc->fence_lock, flags);
++
++	if (fence) {
++		dma_fence_signal(fence);
++		dma_fence_put(fence);
++	}
++
  	if (slot->render_id && vc->khrn_v3d_enabled) {
  		kh_ret = vc_khrn_wait(vc, slot->render_id);
  		if (kh_ret) {
@@ -200,7 +223,7 @@ index 89fe91f..880ac5a 100644
  			dev_err_ratelimited(vc->drm.dev,
  					    "V3D KHST wait failed (%d, seq=%llu, id=%llu)\n",
  					    kh_ret, slot->seqno, slot->render_id);
-@@ -1534,6 +1627,7 @@ static void vc_kona_retire_work(struct work_struct *work)
+@@ -1534,6 +1646,7 @@ static void vc_kona_retire_work(struct work_struct *work)
  				vc->khrn_v3d_enabled = false;
  			}
  		} else {
@@ -208,9 +231,30 @@ index 89fe91f..880ac5a 100644
  			vc->khrn_timeouts = 0;
  		}
  	}
-@@ -1564,11 +1658,20 @@ static void vc_kona_retire_work(struct work_struct *work)
- 	}
+@@ -1543,32 +1656,21 @@ static void vc_kona_retire_work(struct work_struct *work)
+ 	if (slot->render_id > READ_ONCE(vc->finished_render_id))
+ 		WRITE_ONCE(vc->finished_render_id, slot->render_id);
  
+-	/*
+-	 * Signal fence BEFORE releasing BO references so any final BO free
+-	 * waiting on bo->last_fence returns immediately without deadlocking.
+-	 */
+-	{
+-		struct dma_fence *fence;
+-		unsigned long flags;
+-
+-		spin_lock_irqsave(&vc->fence_lock, flags);
+-		fence = slot->fence;
+-		slot->fence = NULL;
+-		slot->seqno = 0;
+-		spin_unlock_irqrestore(&vc->fence_lock, flags);
+-
+-		if (fence) {
+-			dma_fence_signal(fence);
+-			dma_fence_put(fence);
+-		}
+-	}
+-
  	if (slot->bos) {
 -		for (i = 0; i < slot->bo_count; i++) {
 -			if (slot->bos[i])
@@ -233,7 +277,7 @@ index 89fe91f..880ac5a 100644
  		slot->bos = NULL;
  		slot->bo_count = 0;
  	}
-@@ -1790,7 +1893,54 @@ static int vc_kona_set_tiling_ioctl(struct drm_device *drm, void *data,
+@@ -1790,7 +1892,54 @@ static int vc_kona_set_tiling_ioctl(struct drm_device *drm, void *data,
  	if (!obj)
  		return -ENOENT;
  
@@ -288,7 +332,7 @@ index 89fe91f..880ac5a 100644
  	drm_gem_object_put(obj);
  	return 0;
  }
-@@ -1842,8 +1992,12 @@ static int vc_kona_wait_seqno_ioctl(struct drm_device *drm, void *data,
+@@ -1842,8 +1991,12 @@ static int vc_kona_wait_seqno_ioctl(struct drm_device *drm, void *data,
  
  	timeout = args->timeout_ns ?
  		  nsecs_to_jiffies(min_t(u64, args->timeout_ns, 5ULL * NSEC_PER_SEC)) :
@@ -302,7 +346,7 @@ index 89fe91f..880ac5a 100644
  	dma_fence_put(fence);
  	if (ret == 0)
  		return -ETIME;
-@@ -1880,8 +2034,12 @@ static int vc_kona_wait_bo_ioctl(struct drm_device *drm, void *data,
+@@ -1880,8 +2033,12 @@ static int vc_kona_wait_bo_ioctl(struct drm_device *drm, void *data,
  
  	timeout = args->timeout_ns ?
  		  nsecs_to_jiffies(min_t(u64, args->timeout_ns, 5ULL * NSEC_PER_SEC)) :
@@ -316,7 +360,7 @@ index 89fe91f..880ac5a 100644
  	dma_fence_put(fence);
  	drm_gem_object_put(obj);
  	if (ret == 0)
-@@ -2091,6 +2249,41 @@ static int vc_kona_reloc_shader_recs(struct vc_kona_drm *vc,
+@@ -2091,6 +2248,41 @@ static int vc_kona_reloc_shader_recs(struct vc_kona_drm *vc,
  	return 0;
  }
  
@@ -326,7 +370,7 @@ index 89fe91f..880ac5a 100644
 +	u32 start = n > 64 ? n - 64 : 0;
 +
 +	dev_err(vc->drm.dev, "SUBMIT HIST DUMP: uptime_s=%llu deps_seq=%llu slow_seq=%llu submits=%u wait_ok=%llu wait_fail=%llu shows=%llu timeouts=%u v3d=%d lastbulk=%llu lastbin=%llu lastrender=%llu\n",
-+		(unsigned long long)(jiffies / HZ),
++		(unsigned long long)ktime_get_seconds(),
 +		(unsigned long long)vc->khrn_deps_seq,
 +		(unsigned long long)vc->khrn_slow_deps_seq,
 +		vc->submit_hist_idx, (unsigned long long)vc->dbg_wait_ok,
@@ -358,7 +402,7 @@ index 89fe91f..880ac5a 100644
  static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
  				   struct drm_file *file_priv)
  {
-@@ -2110,6 +2303,8 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
+@@ -2110,6 +2302,8 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
  	struct drm_gem_dma_object *msaa_color_write = NULL;
  	struct drm_gem_dma_object *msaa_zs_write = NULL;
  	struct vc_kona_fmem fm;
@@ -367,7 +411,7 @@ index 89fe91f..880ac5a 100644
  	u32 bo_index[2] = { ~0U, ~0U };
  	u32 shader_state_count = 0;
  	u32 bin_tiles_x = 0, bin_tiles_y = 0;
-@@ -2122,6 +2317,7 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
+@@ -2122,6 +2316,7 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
  	unsigned int i;
  	int ret = 0;
  
@@ -375,7 +419,7 @@ index 89fe91f..880ac5a 100644
  	if (args->bin_cl_size > (512 * 1024) ||
  	    args->shader_rec_size > (1024 * 1024) ||
  	    args->uniforms_size > (1024 * 1024) ||
-@@ -2283,7 +2479,9 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
+@@ -2283,7 +2478,9 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
  		oversized_exec = (sr_aligned + args->uniforms_size) >
  				 VC_KONA_EXEC_SLOT_SIZE;
  		if (oversized_exec) {
@@ -385,7 +429,7 @@ index 89fe91f..880ac5a 100644
  			slot_idx = 0;
  			slot = &vc->slots[0];
  			slot_exec_vaddr = vc->exec_vaddr;
-@@ -2292,7 +2490,25 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
+@@ -2292,7 +2489,25 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
  			slot_idx = vc->slot_head % VC_KONA_EXEC_SLOTS;
  			vc->slot_head++;
  			slot = &vc->slots[slot_idx];
@@ -412,7 +456,7 @@ index 89fe91f..880ac5a 100644
  			slot_exec_vaddr = (u8 *)vc->exec_vaddr +
  					  (size_t)slot_idx * VC_KONA_EXEC_SLOT_SIZE;
  			slot_exec_dma = vc->exec_dma +
-@@ -2303,6 +2519,7 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
+@@ -2303,6 +2518,7 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
  		uniforms_dma = shader_rec_dma + sr_aligned;
  		sr_pos_dma = shader_rec_dma;
  
@@ -420,7 +464,7 @@ index 89fe91f..880ac5a 100644
  		vc_fmem_init(&fm, vc->khrn_fmem_buf);
  
  		/* 1. Build validated & relocated Binning Command List (BCL) */
-@@ -2646,10 +2863,15 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
+@@ -2646,10 +2862,15 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
  				wmb();
  
  				mutex_lock(&vc->khst_tx_mutex);
@@ -436,7 +480,7 @@ index 89fe91f..880ac5a 100644
  				if (!kh_ret) {
  					kh_ret = vc_khrn_submit_bin_render_locked(vc,
  										  KHRN_REQ_TASK_BIN,
-@@ -2672,10 +2894,40 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
+@@ -2672,10 +2893,40 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
  					if (!kh_ret)
  						vc->khrn_last_render_id = render_id;
  				}
@@ -478,7 +522,7 @@ index 89fe91f..880ac5a 100644
  							    "V3D KHST submit failed (%d, bcl=%u rcl=%u tiles=%ux%u)\n",
  							    kh_ret, args->bin_cl_size,
  							    rcl_end - rcl_off,
-@@ -2736,6 +2988,8 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
+@@ -2736,6 +2987,8 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
  						/* Hand BO ownership + fence ref to async retire worker */
  						reinit_completion(&slot->retired);
  						slot->render_id = render_id;
@@ -487,7 +531,7 @@ index 89fe91f..880ac5a 100644
  						slot->bos = bos;
  						slot->bo_count = args->bo_handle_count;
  						bos = NULL;
-@@ -2747,9 +3001,15 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
+@@ -2747,9 +3000,15 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
  
  						queue_work(vc->retire_wq, &slot->retire_work);
  						if (oversized_exec)
@@ -504,7 +548,7 @@ index 89fe91f..880ac5a 100644
  						WRITE_ONCE(vc->finished_seqno, seqno);
  						WRITE_ONCE(vc->finished_render_id, render_id);
  						if (out_sync) {
-@@ -2782,6 +3042,28 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
+@@ -2782,6 +3041,28 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
  			dma_fence_put(stub);
  		}
  	}
@@ -533,7 +577,7 @@ index 89fe91f..880ac5a 100644
  	mutex_unlock(&vc->submit_mutex);
  
  	if (ret)
-@@ -2804,6 +3086,8 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
+@@ -2804,6 +3085,8 @@ static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
  	kvfree(handles);
  	if (out_sync)
  		drm_syncobj_put(out_sync);
@@ -542,7 +586,7 @@ index 89fe91f..880ac5a 100644
  	return ret;
  }
  
-@@ -2906,6 +3190,30 @@ static const struct drm_connector_funcs vc_kona_conn_funcs = {
+@@ -2906,6 +3189,30 @@ static const struct drm_connector_funcs vc_kona_conn_funcs = {
  	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
  };
  
@@ -573,7 +617,7 @@ index 89fe91f..880ac5a 100644
  static enum hrtimer_restart vc_kona_vblank_timer_cb(struct hrtimer *timer)
  {
  	struct vc_kona_drm *vc = container_of(timer, struct vc_kona_drm,
-@@ -2915,6 +3223,7 @@ static enum hrtimer_restart vc_kona_vblank_timer_cb(struct hrtimer *timer)
+@@ -2915,6 +3222,7 @@ static enum hrtimer_restart vc_kona_vblank_timer_cb(struct hrtimer *timer)
  		return HRTIMER_NORESTART;
  
  	drm_crtc_handle_vblank(&vc->crtc);
@@ -581,7 +625,7 @@ index 89fe91f..880ac5a 100644
  	hrtimer_forward_now(timer, ns_to_ktime(VC_KONA_VBLANK_PERIOD_NS));
  	return HRTIMER_RESTART;
  }
-@@ -2960,6 +3269,8 @@ static void vc_kona_crtc_atomic_disable(struct drm_crtc *crtc,
+@@ -2960,6 +3268,8 @@ static void vc_kona_crtc_atomic_disable(struct drm_crtc *crtc,
  {
  	struct vc_kona_drm *vc = to_vc_kona(crtc->dev);
  
@@ -590,7 +634,7 @@ index 89fe91f..880ac5a 100644
  	if (vc_kona_enable_vblank)
  		drm_crtc_vblank_off(crtc);
  
-@@ -3044,6 +3355,78 @@ static void vc_kona_blit_rgb565_to_xrgb(void __iomem *dst_io, const void *src,
+@@ -3044,6 +3354,78 @@ static void vc_kona_blit_rgb565_to_xrgb(void __iomem *dst_io, const void *src,
  	}
  }
  
@@ -669,7 +713,7 @@ index 89fe91f..880ac5a 100644
  static void vc_kona_flush_wfc(struct vc_kona_drm *vc, struct drm_crtc *crtc)
  {
  	struct drm_plane *ordered[VC_KONA_NUM_PLANES] = {};
-@@ -3079,6 +3462,15 @@ static void vc_kona_flush_wfc(struct vc_kona_drm *vc, struct drm_crtc *crtc)
+@@ -3079,6 +3461,15 @@ static void vc_kona_flush_wfc(struct vc_kona_drm *vc, struct drm_crtc *crtc)
  
  	mutex_lock(&vc->wfc_mutex);
  	scene.commit_count = ++vc->wfc_commit_count;
@@ -685,7 +729,7 @@ index 89fe91f..880ac5a 100644
  
  	for (z = 0; z < VC_KONA_NUM_PLANES; z++) {
  		struct drm_plane_state *ps;
-@@ -3101,12 +3493,27 @@ static void vc_kona_flush_wfc(struct vc_kona_drm *vc, struct drm_crtc *crtc)
+@@ -3101,12 +3492,27 @@ static void vc_kona_flush_wfc(struct vc_kona_drm *vc, struct drm_crtc *crtc)
  		ps = plane->state;
  		fb = ps->fb;
  		gem = drm_fb_dma_get_gem_obj(fb, 0);
@@ -715,7 +759,7 @@ index 89fe91f..880ac5a 100644
  
  		bo = to_vc_kona_bo(&gem->base);
  
-@@ -3117,34 +3524,172 @@ static void vc_kona_flush_wfc(struct vc_kona_drm *vc, struct drm_crtc *crtc)
+@@ -3117,34 +3523,172 @@ static void vc_kona_flush_wfc(struct vc_kona_drm *vc, struct drm_crtc *crtc)
  		if (bo_fence) {
  			if (!dma_fence_is_signaled(bo_fence))
  				dma_fence_wait_timeout(bo_fence, false,
@@ -898,7 +942,7 @@ index 89fe91f..880ac5a 100644
  				vc_khrn_umem_acquire(vc, bo->vc_umem_hdl);
  				vc_khrn_task_show(vc, stream_hdl, khrn_fmt,
  						  fb->width, fb->height, fb->pitches[0],
-@@ -3305,10 +3850,24 @@ static void vc_kona_crtc_atomic_flush(struct drm_crtc *crtc,
+@@ -3305,10 +3849,24 @@ static void vc_kona_crtc_atomic_flush(struct drm_crtc *crtc,
  	}
  
  	if (crtc->state->event) {
@@ -925,7 +969,7 @@ index 89fe91f..880ac5a 100644
  	}
  }
  
-@@ -3359,6 +3918,22 @@ static const struct drm_plane_helper_funcs vc_kona_plane_helper_funcs = {
+@@ -3359,6 +3917,22 @@ static const struct drm_plane_helper_funcs vc_kona_plane_helper_funcs = {
  	.atomic_update = vc_kona_plane_atomic_update,
  };
  
@@ -948,7 +992,7 @@ index 89fe91f..880ac5a 100644
  static const struct drm_plane_funcs vc_kona_plane_funcs = {
  	.update_plane = drm_atomic_helper_update_plane,
  	.disable_plane = drm_atomic_helper_disable_plane,
-@@ -3366,6 +3941,7 @@ static const struct drm_plane_funcs vc_kona_plane_funcs = {
+@@ -3366,6 +3940,7 @@ static const struct drm_plane_funcs vc_kona_plane_funcs = {
  	.reset = drm_atomic_helper_plane_reset,
  	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
  	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
@@ -956,7 +1000,7 @@ index 89fe91f..880ac5a 100644
  };
  
  static const u32 vc_kona_formats[] = {
-@@ -3376,8 +3952,70 @@ static const u32 vc_kona_formats[] = {
+@@ -3376,8 +3951,70 @@ static const u32 vc_kona_formats[] = {
  	DRM_FORMAT_RGB565,
  };
  
@@ -1028,7 +1072,7 @@ index 89fe91f..880ac5a 100644
  	.atomic_check = drm_atomic_helper_check,
  	.atomic_commit = drm_atomic_helper_commit,
  };
-@@ -3443,6 +4081,13 @@ static int vc_kona_drm_probe(struct platform_device *pdev)
+@@ -3443,6 +4080,13 @@ static int vc_kona_drm_probe(struct platform_device *pdev)
  	if (!vc->retire_wq)
  		return -ENOMEM;
  
@@ -1042,7 +1086,7 @@ index 89fe91f..880ac5a 100644
  	for (i = 0; i < VC_KONA_EXEC_SLOTS; i++) {
  		vc->slots[i].vc = vc;
  		INIT_WORK(&vc->slots[i].retire_work, vc_kona_retire_work);
-@@ -3500,7 +4145,7 @@ static int vc_kona_drm_probe(struct platform_device *pdev)
+@@ -3500,7 +4144,7 @@ static int vc_kona_drm_probe(struct platform_device *pdev)
  					       &vc_kona_plane_funcs,
  					       vc_kona_formats,
  					       ARRAY_SIZE(vc_kona_formats),
@@ -1051,7 +1095,7 @@ index 89fe91f..880ac5a 100644
  		if (ret)
  			goto err_vchiq;
  
-@@ -3580,6 +4225,8 @@ static int vc_kona_drm_probe(struct platform_device *pdev)
+@@ -3580,6 +4224,8 @@ static int vc_kona_drm_probe(struct platform_device *pdev)
  	}
  err_wq:
  	destroy_workqueue(vc->retire_wq);
@@ -1060,7 +1104,7 @@ index 89fe91f..880ac5a 100644
  	return ret;
  }
  
-@@ -3593,6 +4240,8 @@ static void vc_kona_drm_remove(struct platform_device *pdev)
+@@ -3593,6 +4239,8 @@ static void vc_kona_drm_remove(struct platform_device *pdev)
  	drm_atomic_helper_shutdown(&vc->drm);
  	flush_workqueue(vc->retire_wq);
  	destroy_workqueue(vc->retire_wq);

@@ -13,9 +13,15 @@ SHA=ae49fc62cc5a21303868ba77049791b919a1bb45d1fea303083709d837225c65
 FILE=boot-i9082-debian-6.12.121-bcm59056-gatefix-colorfix6-1150-gpuallgcc21.img
 COMMIT=2ad9f3585d7d23ed316a1fd0627454a1199bedd2
 
-echo "downloading gcc21 boot image..."
-curl -fsSL -o "$IMG" "https://cdn.jsdelivr.net/gh/amirmasoud15/hydra1@$COMMIT/i9082-debian/$FILE" \
-  || curl -fsSL -o "$IMG" "https://raw.githubusercontent.com/amirmasoud15/hydra1/arena/e1732665-hydra1/i9082-debian/$FILE"
+# Prefer an image already copied to /root (e.g. via scp) - the phone's
+# DNS is broken, so downloading on-device may fail entirely.
+if [ -f "$IMG" ] && echo "$SHA  $IMG" | sha256sum -c - >/dev/null 2>&1; then
+  echo "using existing $IMG (hash OK)"
+else
+  echo "downloading gcc21 boot image..."
+  curl -fsSL -o "$IMG" "https://cdn.jsdelivr.net/gh/amirmasoud15/hydra1@$COMMIT/i9082-debian/$FILE" \
+    || curl -fsSL -o "$IMG" "https://raw.githubusercontent.com/amirmasoud15/hydra1/arena/e1732665-hydra1/i9082-debian/$FILE"
+fi
 
 echo "$SHA  $IMG" | sha256sum -c -
 

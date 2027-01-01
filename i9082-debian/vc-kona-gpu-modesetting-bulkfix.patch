@@ -25,7 +25,7 @@
  	struct dma_fence *fence;
  	struct drm_gem_object **bos;
  	u32 bo_count;
-@@ -356,6 +360,27 @@
+@@ -356,6 +360,28 @@
  	bool overflow;
  };
  
@@ -35,6 +35,7 @@
 +	size_t size;
 +	u32 umem_hdl;
 +	u32 shadow_stream;
++	struct drm_framebuffer *rswap_fb;
 +};
 +
 +struct vc_kona_submit_hist {
@@ -53,7 +54,7 @@
  struct vc_kona_drm {
  	struct drm_device drm;
  	struct drm_plane planes[VC_KONA_NUM_PLANES];
-@@ -372,6 +397,7 @@
+@@ -372,6 +398,7 @@
  	bool suspended;
  	struct hrtimer vblank_timer;
  	bool vblank_enabled;
@@ -61,7 +62,7 @@
  
  	/* VCHIQ connection */
  	struct vchiq_instance *vchiq_inst;
-@@ -393,6 +419,13 @@
+@@ -393,6 +420,16 @@
  	u32 wfc_reply_len;
  	struct wfc_commit_scene_msg wfc_commit_msg;
  
@@ -72,10 +73,13 @@
 +	 */
 +	struct vc_kona_detile_shadow detile_shadow[VC_KONA_NUM_PLANES];
 +
++	/* Periodic shadow refresh for swap_rb planes (vc_kona_rswap_work). */
++	struct delayed_work rswap_work;
++
  	/* VCHIQ 'dspc' v2 LCD panel power control */
  	struct mutex dspc_mutex;
  	unsigned int dspc_svc;
-@@ -428,6 +461,11 @@
+@@ -428,6 +465,11 @@
  	bool khrn_ready;
  	bool khrn_v3d_enabled;
  	u32 khrn_timeouts;
@@ -87,7 +91,7 @@
  	u64 khrn_deps_seq;
  	u64 khrn_slow_deps_seq;
  	u64 khrn_last_bulk_id;
-@@ -446,13 +484,32 @@
+@@ -446,13 +488,32 @@
  
  	/* Pipelined 3D job slots & dma_fence retirement */
  	struct workqueue_struct *retire_wq;
@@ -120,7 +124,7 @@
  };
  
  static inline struct vc_kona_drm *to_vc_kona(struct drm_device *drm)
-@@ -467,6 +524,8 @@
+@@ -467,6 +528,8 @@
  
  /* ---- VCHIQ 'WFCI' v10 Multi-Plane HVS Compositor Helpers ---- */
  
@@ -129,7 +133,7 @@
  static int vc_wfc_vchiq_cb(struct vchiq_instance *inst, enum vchiq_reason reason,
  			   struct vchiq_header *hdr, unsigned int handle,
  			   void *bulk_userdata)
-@@ -488,6 +547,7 @@
+@@ -488,6 +551,7 @@
  					      ev_mask, hdr->size);
  				if ((ev_mask & 1) && READ_ONCE(vc->vblank_enabled)) {
  					drm_crtc_handle_vblank(&vc->crtc);
@@ -137,7 +141,7 @@
  					hrtimer_start(&vc->vblank_timer,
  						      ns_to_ktime(VC_KONA_VBLANK_PERIOD_NS),
  						      HRTIMER_MODE_REL);
-@@ -934,7 +994,7 @@
+@@ -934,7 +998,7 @@
  				    u64 dep0, u64 dep1, u32 xp_dep0,
  				    u64 *out_deps_id,
  				    const void *payload, u32 payload_len,
@@ -146,7 +150,7 @@
  {
  	u32 wire_len = 140 + payload_len + 4;
  	u8 *p = vc->khrn_wire_buf;
-@@ -965,6 +1025,16 @@
+@@ -965,6 +1029,16 @@
  		memcpy(p, &dep0, sizeof(dep0));
  	if (dep1 && dep1 != dep0)
  		memcpy(p + 8, &dep1, sizeof(dep1));
@@ -163,7 +167,7 @@
  	memcpy(p + 120, &deps_id, sizeof(deps_id));
  	if (xp_dep0)
  		memcpy(p + 128, &xp_dep0, sizeof(xp_dep0));
-@@ -995,7 +1065,7 @@
+@@ -995,7 +1069,7 @@
  	mutex_lock(&vc->khst_tx_mutex);
  	ret = vc_khrn_send_wire_locked(vc, req_type, dep0, dep1, xp_dep0,
  				       out_deps_id, payload, payload_len,
@@ -172,7 +176,7 @@
  	mutex_unlock(&vc->khst_tx_mutex);
  	if (ret) {
  		mutex_unlock(&vc->khst_rpc_mutex);
-@@ -1072,7 +1142,7 @@
+@@ -1072,7 +1146,7 @@
  	mutex_lock(&vc->khst_tx_mutex);
  	ret = vc_khrn_send_wire_locked(vc, KHRN_REQ_UMEM_ACQUIRE, 0, 0, 0,
  				       NULL, &umem_hdl, sizeof(umem_hdl),
@@ -181,7 +185,7 @@
  	mutex_unlock(&vc->khst_tx_mutex);
  	return ret;
  }
-@@ -1087,7 +1157,7 @@
+@@ -1087,7 +1161,7 @@
  	mutex_lock(&vc->khst_tx_mutex);
  	ret = vc_khrn_send_wire_locked(vc, KHRN_REQ_UMEM_RELEASE, 0, 0, 0,
  				       NULL, &umem_hdl, sizeof(umem_hdl),
@@ -190,7 +194,7 @@
  	mutex_unlock(&vc->khst_tx_mutex);
  	return ret;
  }
-@@ -1114,7 +1184,9 @@
+@@ -1114,7 +1188,9 @@
  	mutex_lock(&vc->khst_tx_mutex);
  	ret = vc_khrn_send_wire_locked(vc, KHRN_REQ_TASK_SHOW,
  				       0, 0, umem_hdl, out_show_id,
@@ -201,7 +205,7 @@
  	mutex_unlock(&vc->khst_tx_mutex);
  	return ret;
  }
-@@ -1137,11 +1209,15 @@
+@@ -1137,11 +1213,15 @@
  
  	ret = vc_khrn_send_wire_locked(vc, KHRN_REQ_UNMEM_TRANSMIT, dep0, 0, 0,
  				       &upload_id, payload, sizeof(payload),
@@ -218,7 +222,7 @@
  	if (out_upload_id)
  		*out_upload_id = upload_id;
  
-@@ -1151,6 +1227,10 @@
+@@ -1151,6 +1231,10 @@
  	if (!ret)
  		ret = vchiq_bulk_transmit(vc->vchiq_inst, vc->khst_svc, back, back_len,
  					  NULL, VCHIQ_BULK_MODE_BLOCKING);
@@ -229,7 +233,7 @@
  	vchiq_release_service(vc->vchiq_inst, vc->khst_svc);
  	return ret;
  }
-@@ -1158,7 +1238,8 @@
+@@ -1158,7 +1242,8 @@
  /* Caller holds khst_tx_mutex */
  static int vc_khrn_submit_bin_render_locked(struct vc_kona_drm *vc, u32 req_type,
  					    u64 dep0, u64 dep1, u64 upload_id,
@@ -239,7 +243,7 @@
  {
  	u8 payload[44];
  	u32 w[8];
-@@ -1179,13 +1260,17 @@
+@@ -1179,13 +1264,17 @@
  
  	return vc_khrn_send_wire_locked(vc, req_type, dep0, dep1, 0,
  					out_task_id, payload, sizeof(payload),
@@ -258,7 +262,7 @@
  
  	if (!vc->khrn_ready)
  		return 0;
-@@ -1193,8 +1278,38 @@
+@@ -1193,8 +1282,38 @@
  	dep0 = wait_for_id ? (wait_for_id | (1ULL << 63)) :
  	       ((vc->khrn_deps_seq - 1) | (1ULL << 63));
  
@@ -299,7 +303,7 @@
  }
  
  /* ---- 'khrn_fmem' Buffer & Fixup Builder ---- */
-@@ -1513,17 +1628,63 @@
+@@ -1513,17 +1632,63 @@
  	return &f->base;
  }
  
@@ -363,7 +367,7 @@
  			dev_err_ratelimited(vc->drm.dev,
  					    "V3D KHST wait failed (%d, seq=%llu, id=%llu)\n",
  					    kh_ret, slot->seqno, slot->render_id);
-@@ -1534,6 +1695,7 @@
+@@ -1534,6 +1699,7 @@
  				vc->khrn_v3d_enabled = false;
  			}
  		} else {
@@ -371,7 +375,7 @@
  			vc->khrn_timeouts = 0;
  		}
  	}
-@@ -1543,32 +1705,21 @@
+@@ -1543,32 +1709,21 @@
  	if (slot->render_id > READ_ONCE(vc->finished_render_id))
  		WRITE_ONCE(vc->finished_render_id, slot->render_id);
  
@@ -417,7 +421,7 @@
  		slot->bos = NULL;
  		slot->bo_count = 0;
  	}
-@@ -1790,7 +1941,54 @@
+@@ -1790,7 +1945,54 @@
  	if (!obj)
  		return -ENOENT;
  
@@ -472,7 +476,7 @@
  	drm_gem_object_put(obj);
  	return 0;
  }
-@@ -1842,8 +2040,12 @@
+@@ -1842,8 +2044,12 @@
  
  	timeout = args->timeout_ns ?
  		  nsecs_to_jiffies(min_t(u64, args->timeout_ns, 5ULL * NSEC_PER_SEC)) :
@@ -486,7 +490,7 @@
  	dma_fence_put(fence);
  	if (ret == 0)
  		return -ETIME;
-@@ -1880,8 +2082,12 @@
+@@ -1880,8 +2086,12 @@
  
  	timeout = args->timeout_ns ?
  		  nsecs_to_jiffies(min_t(u64, args->timeout_ns, 5ULL * NSEC_PER_SEC)) :
@@ -500,7 +504,7 @@
  	dma_fence_put(fence);
  	drm_gem_object_put(obj);
  	if (ret == 0)
-@@ -2091,6 +2297,42 @@
+@@ -2091,6 +2301,42 @@
  	return 0;
  }
  
@@ -543,7 +547,7 @@
  static int vc_kona_submit_cl_ioctl(struct drm_device *drm, void *data,
  				   struct drm_file *file_priv)
  {
-@@ -2110,6 +2352,8 @@
+@@ -2110,6 +2356,8 @@
  	struct drm_gem_dma_object *msaa_color_write = NULL;
  	struct drm_gem_dma_object *msaa_zs_write = NULL;
  	struct vc_kona_fmem fm;
@@ -552,7 +556,7 @@
  	u32 bo_index[2] = { ~0U, ~0U };
  	u32 shader_state_count = 0;
  	u32 bin_tiles_x = 0, bin_tiles_y = 0;
-@@ -2122,6 +2366,7 @@
+@@ -2122,6 +2370,7 @@
  	unsigned int i;
  	int ret = 0;
  
@@ -560,7 +564,7 @@
  	if (args->bin_cl_size > (512 * 1024) ||
  	    args->shader_rec_size > (1024 * 1024) ||
  	    args->uniforms_size > (1024 * 1024) ||
-@@ -2283,7 +2528,9 @@
+@@ -2283,7 +2532,9 @@
  		oversized_exec = (sr_aligned + args->uniforms_size) >
  				 VC_KONA_EXEC_SLOT_SIZE;
  		if (oversized_exec) {
@@ -570,7 +574,7 @@
  			slot_idx = 0;
  			slot = &vc->slots[0];
  			slot_exec_vaddr = vc->exec_vaddr;
-@@ -2292,7 +2539,25 @@
+@@ -2292,7 +2543,25 @@
  			slot_idx = vc->slot_head % VC_KONA_EXEC_SLOTS;
  			vc->slot_head++;
  			slot = &vc->slots[slot_idx];
@@ -597,7 +601,7 @@
  			slot_exec_vaddr = (u8 *)vc->exec_vaddr +
  					  (size_t)slot_idx * VC_KONA_EXEC_SLOT_SIZE;
  			slot_exec_dma = vc->exec_dma +
-@@ -2303,6 +2568,7 @@
+@@ -2303,6 +2572,7 @@
  		uniforms_dma = shader_rec_dma + sr_aligned;
  		sr_pos_dma = shader_rec_dma;
  
@@ -605,7 +609,7 @@
  		vc_fmem_init(&fm, vc->khrn_fmem_buf);
  
  		/* 1. Build validated & relocated Binning Command List (BCL) */
-@@ -2614,6 +2880,7 @@
+@@ -2614,6 +2884,7 @@
  			u32 front_len, back_len;
  			u32 bin_mem_req = bin_tiles_x * bin_tiles_y * 0x50U;
  			u64 upload_id = 0, bin_id = 0, render_id = 0;
@@ -613,7 +617,7 @@
  			int kh_ret;
  
  			fruit_hdr = (u32 *)fm.buf;
-@@ -2646,36 +2913,94 @@
+@@ -2646,36 +2917,94 @@
  				wmb();
  
  				mutex_lock(&vc->khst_tx_mutex);
@@ -711,7 +715,7 @@
  							    "V3D KHST submit failed (%d, bcl=%u rcl=%u tiles=%ux%u)\n",
  							    kh_ret, args->bin_cl_size,
  							    rcl_end - rcl_off,
-@@ -2736,6 +3061,8 @@
+@@ -2736,6 +3065,8 @@
  						/* Hand BO ownership + fence ref to async retire worker */
  						reinit_completion(&slot->retired);
  						slot->render_id = render_id;
@@ -720,7 +724,7 @@
  						slot->bos = bos;
  						slot->bo_count = args->bo_handle_count;
  						bos = NULL;
-@@ -2747,9 +3074,15 @@
+@@ -2747,9 +3078,15 @@
  
  						queue_work(vc->retire_wq, &slot->retire_work);
  						if (oversized_exec)
@@ -737,7 +741,7 @@
  						WRITE_ONCE(vc->finished_seqno, seqno);
  						WRITE_ONCE(vc->finished_render_id, render_id);
  						if (out_sync) {
-@@ -2782,6 +3115,28 @@
+@@ -2782,6 +3119,28 @@
  			dma_fence_put(stub);
  		}
  	}
@@ -766,7 +770,7 @@
  	mutex_unlock(&vc->submit_mutex);
  
  	if (ret)
-@@ -2804,6 +3159,8 @@
+@@ -2804,6 +3163,8 @@
  	kvfree(handles);
  	if (out_sync)
  		drm_syncobj_put(out_sync);
@@ -775,7 +779,7 @@
  	return ret;
  }
  
-@@ -2854,13 +3211,13 @@
+@@ -2854,13 +3215,13 @@
  	switch (drm_fmt) {
  	case DRM_FORMAT_ABGR8888:
  		*has_alpha = true;
@@ -792,7 +796,7 @@
  	case DRM_FORMAT_XRGB8888:
  		*has_alpha = false;
  		return KHRN_FMT_XRGB_8888_RSO;
-@@ -2906,6 +3263,30 @@
+@@ -2906,6 +3267,30 @@
  	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
  };
  
@@ -823,7 +827,7 @@
  static enum hrtimer_restart vc_kona_vblank_timer_cb(struct hrtimer *timer)
  {
  	struct vc_kona_drm *vc = container_of(timer, struct vc_kona_drm,
-@@ -2915,6 +3296,7 @@
+@@ -2915,6 +3300,7 @@
  		return HRTIMER_NORESTART;
  
  	drm_crtc_handle_vblank(&vc->crtc);
@@ -831,7 +835,190 @@
  	hrtimer_forward_now(timer, ns_to_ktime(VC_KONA_VBLANK_PERIOD_NS));
  	return HRTIMER_RESTART;
  }
-@@ -2945,6 +3327,32 @@
+@@ -2937,6 +3323,182 @@
+ 	hrtimer_try_to_cancel(&vc->vblank_timer);
+ }
+ 
++/* Forward declaration: defined below, needed by the rswap refresh work. */
++static void vc_kona_detile_copy(void *dst, const void *src, size_t src_size,
++								u32 width, u32 height, u32 cpp);
++
++/*
++ * Shadow refresh for swap_rb planes. Xorg modesetting stops issuing
++ * dirty updates for single-buffered drawing ("Disabling kernel dirty
++ * updates, not required"), so no atomic commit happens after the
++ * first frame and a commit-time shadow copy would stay frozen on the
++ * initial black frame. The firmware reads the shadow umem directly
++ * every vsync, so periodically rewriting the shadow contents (no RPC)
++ * keeps the panel live without needing commits.
++ */
++static void vc_kona_rswap_copy(void *dst, const void *src, u32 width,
++							   u32 height, u32 src_pitch)
++{
++#ifdef CONFIG_KERNEL_MODE_NEON
++	if (may_use_simd()) {
++		kernel_neon_begin();
++		vc_kona_neon_blit_xbgr_to_xrgb(dst, src, width, height,
++									   src_pitch, width * 4);
++		kernel_neon_end();
++		return;
++	}
++#endif
++	{
++		u32 y;
++
++		for (y = 0; y < height; y++) {
++			const u32 *sp = (const u32 *)((const u8 *)src +
++						(size_t)y * src_pitch);
++			u32 *dp = (u32 *)dst + (size_t)y * width;
++			u32 x;
++
++			for (x = 0; x < width; x++) {
++				u32 v = sp[x];
++
++				dp[x] = (v & 0xff00ff00U) |
++					((v & 0x00ff0000U) >> 16) |
++					((v & 0x000000ffU) << 16);
++			}
++		}
++	}
++}
++
++static void vc_kona_rswap_activate(struct vc_kona_drm *vc, unsigned int z,
++								   struct drm_framebuffer *fb)
++{
++	struct vc_kona_detile_shadow *sh = &vc->detile_shadow[z];
++
++	if (sh->rswap_fb != fb) {
++		if (sh->rswap_fb)
++			drm_framebuffer_put(sh->rswap_fb);
++		sh->rswap_fb = fb;
++		drm_framebuffer_get(fb);
++	}
++	mod_delayed_work(system_wq, &vc->rswap_work, msecs_to_jiffies(16));
++}
++
++static void vc_kona_rswap_deactivate(struct vc_kona_drm *vc, unsigned int z)
++{
++	struct vc_kona_detile_shadow *sh = &vc->detile_shadow[z];
++
++	if (sh->rswap_fb) {
++		drm_framebuffer_put(sh->rswap_fb);
++		sh->rswap_fb = NULL;
++	}
++}
++
++static void vc_kona_rswap_work(struct work_struct *work)
++{
++	struct vc_kona_drm *vc = container_of(work, struct vc_kona_drm,
++										  rswap_work.work);
++	bool any = false;
++	unsigned int z;
++
++	mutex_lock(&vc->wfc_mutex);
++	for (z = 0; z < VC_KONA_NUM_PLANES; z++) {
++		struct vc_kona_detile_shadow *sh = &vc->detile_shadow[z];
++		struct drm_framebuffer *fb = sh->rswap_fb;
++		struct drm_gem_dma_object *gem;
++		struct vc_kona_bo *bo;
++		struct dma_fence *fence = NULL;
++		unsigned long fflags;
++		size_t src_avail, need;
++		u32 cpp;
++
++		if (!fb || !sh->vaddr || !sh->umem_hdl)
++			continue;
++		any = true;
++
++		gem = drm_fb_dma_get_gem_obj(fb, 0);
++		if (!gem || !gem->vaddr)
++			continue;
++		bo = to_vc_kona_bo(&gem->base);
++
++		spin_lock_irqsave(&vc->fence_lock, fflags);
++		if (bo->last_fence)
++			fence = dma_fence_get(bo->last_fence);
++		spin_unlock_irqrestore(&vc->fence_lock, fflags);
++		if (fence && !dma_fence_is_signaled(fence)) {
++			dma_fence_put(fence);
++			continue;
++		}
++		if (fence)
++			dma_fence_put(fence);
++
++		cpp = fb->format->cpp[0];
++		need = (size_t)fb->width * fb->height * cpp;
++		if (sh->size < need)
++			continue;
++		src_avail = gem->base.size > fb->offsets[0] ?
++			gem->base.size - fb->offsets[0] : 0;
++
++		dma_sync_single_for_cpu(vc->drm.dev,
++			gem->dma_addr + fb->offsets[0], src_avail,
++			DMA_FROM_DEVICE);
++		dmac_flush_range(gem->vaddr + fb->offsets[0],
++			(u8 *)gem->vaddr + fb->offsets[0] + src_avail);
++
++		if (bo->modifier == DRM_FORMAT_MOD_BROADCOM_VC4_T_TILED) {
++			u32 *pp = sh->vaddr;
++			size_t i, n = (size_t)fb->width * fb->height;
++
++			vc_kona_detile_copy(sh->vaddr,
++						gem->vaddr + fb->offsets[0],
++						src_avail, fb->width, fb->height,
++						cpp);
++			for (i = 0; i < n; i++) {
++				u32 v = pp[i];
++
++				pp[i] = (v & 0xff00ff00U) |
++					((v & 0x00ff0000U) >> 16) |
++					((v & 0x000000ffU) << 16);
++			}
++		} else {
++			vc_kona_rswap_copy(sh->vaddr,
++					   gem->vaddr + fb->offsets[0],
++					   fb->width, fb->height,
++					   fb->pitches[0]);
++		}
++
++		dmac_flush_range(sh->vaddr, (u8 *)sh->vaddr + need);
++		dma_sync_single_for_device(vc->drm.dev, sh->dma, need,
++					   DMA_TO_DEVICE);
++	}
++	mutex_unlock(&vc->wfc_mutex);
++
++	if (any)
++		schedule_delayed_work(&vc->rswap_work, msecs_to_jiffies(16));
++}
++
++static int vc_kona_fb_dirty(struct drm_framebuffer *fb,
++				struct drm_file *file_priv,
++				unsigned int flags, unsigned int color,
++				struct drm_clip_rect *clips,
++				unsigned int num_clips)
++{
++	struct vc_kona_drm *vc = to_vc_kona(fb->dev);
++	unsigned int z;
++
++	for (z = 0; z < VC_KONA_NUM_PLANES; z++) {
++		if (READ_ONCE(vc->detile_shadow[z].rswap_fb) == fb) {
++			mod_delayed_work(system_wq, &vc->rswap_work, 0);
++			break;
++		}
++	}
++	return 0;
++}
++
++static const struct drm_framebuffer_funcs vc_kona_fb_funcs = {
++	.destroy = drm_gem_fb_destroy,
++	.create_handle = drm_gem_fb_create_handle,
++	.dirty = vc_kona_fb_dirty,
++};
++
+ static void vc_kona_crtc_atomic_enable(struct drm_crtc *crtc,
+ 				       struct drm_atomic_state *state)
+ {
+@@ -2945,6 +3507,32 @@
  
  	vc_dspc_set_power(vc, VC_DSPC_POWER_FULL);
  
@@ -864,7 +1051,7 @@
  	mutex_lock(&vc->wfc_mutex);
  	vc->wfc_epoch++;
  	mutex_unlock(&vc->wfc_mutex);
-@@ -2960,6 +3368,8 @@
+@@ -2960,9 +3548,20 @@
  {
  	struct vc_kona_drm *vc = to_vc_kona(crtc->dev);
  
@@ -873,7 +1060,19 @@
  	if (vc_kona_enable_vblank)
  		drm_crtc_vblank_off(crtc);
  
-@@ -3044,6 +3454,78 @@
++	/* Stop shadow refresh and drop its framebuffer references. */
++	cancel_delayed_work_sync(&vc->rswap_work);
++	{
++		unsigned int z;
++
++		for (z = 0; z < VC_KONA_NUM_PLANES; z++)
++			vc_kona_rswap_deactivate(vc, z);
++	}
++
+ 	vc_dspc_set_power(vc, VC_DSPC_POWER_OFF);
+ }
+ 
+@@ -3044,6 +3643,78 @@
  	}
  }
  
@@ -952,7 +1151,7 @@
  static void vc_kona_flush_wfc(struct vc_kona_drm *vc, struct drm_crtc *crtc)
  {
  	struct drm_plane *ordered[VC_KONA_NUM_PLANES] = {};
-@@ -3079,6 +3561,15 @@
+@@ -3079,6 +3750,15 @@
  
  	mutex_lock(&vc->wfc_mutex);
  	scene.commit_count = ++vc->wfc_commit_count;
@@ -968,7 +1167,7 @@
  
  	for (z = 0; z < VC_KONA_NUM_PLANES; z++) {
  		struct drm_plane_state *ps;
-@@ -3090,6 +3581,9 @@
+@@ -3090,6 +3770,9 @@
  		unsigned long fflags;
  		bool has_alpha = false;
  		u32 khrn_fmt, stream_hdl, trans;
@@ -978,7 +1177,7 @@
  		u32 src_w, src_h, dst_w, dst_h;
  		unsigned int rot;
  		bool rot_90_270;
-@@ -3101,12 +3595,44 @@
+@@ -3101,12 +3784,44 @@
  		ps = plane->state;
  		fb = ps->fb;
  		gem = drm_fb_dma_get_gem_obj(fb, 0);
@@ -1025,7 +1224,7 @@
  
  		bo = to_vc_kona_bo(&gem->base);
  
-@@ -3117,34 +3643,319 @@
+@@ -3117,34 +3832,308 @@
  		if (bo_fence) {
  			if (!dma_fence_is_signaled(bo_fence))
  				dma_fence_wait_timeout(bo_fence, false,
@@ -1210,6 +1409,8 @@
 +						bo->wfc_shown_h = fb->height;
 +					bo->wfc_shown_pitch = fb->width * cpp;
 +					bo->wfc_shown_off = 0;
++						if (swap_rb)
++							vc_kona_rswap_activate(vc, z, fb);
 +						dev_info_once(vc->drm.dev,
 +							      "detile show: umem=0x%x %ux%u pitch=%u src_avail=%zu\n",
 +							      sh->umem_hdl, fb->width, fb->height,
@@ -1267,7 +1468,6 @@
 +				    fb->pitches[0] >= fb->width * cpp) {
 +					const u8 *sbase = (const u8 *)gem->vaddr +
 +						fb->offsets[0];
-+					u32 y;
 +					int ret;
 +
 +					/* V3D writes bypass L1 (see detile path) */
@@ -1276,21 +1476,8 @@
 +						src_avail, DMA_FROM_DEVICE);
 +					dmac_flush_range(gem->vaddr + fb->offsets[0],
 +						(u8 *)gem->vaddr + fb->offsets[0] + src_avail);
-+					for (y = 0; y < fb->height; y++) {
-+						const u32 *sp = (const u32 *)(sbase +
-+							(size_t)y * fb->pitches[0]);
-+						u32 *dp = (u32 *)sh->vaddr +
-+							(size_t)y * fb->width;
-+						u32 x;
-+
-+						for (x = 0; x < fb->width; x++) {
-+							u32 v = sp[x];
-+
-+							dp[x] = (v & 0xff00ff00U) |
-+								((v & 0x00ff0000U) >> 16) |
-+								((v & 0x000000ffU) << 16);
-+						}
-+					}
++					vc_kona_rswap_copy(sh->vaddr, sbase, fb->width,
++							   fb->height, fb->pitches[0]);
 +					dmac_flush_range(sh->vaddr, (u8 *)sh->vaddr + need);
 +					dma_sync_single_for_device(vc->drm.dev, sh->dma, need,
 +								   DMA_TO_DEVICE);
@@ -1331,6 +1518,7 @@
 +						bo->wfc_shown_h = fb->height;
 +						bo->wfc_shown_pitch = fb->width * cpp;
 +						bo->wfc_shown_off = 0;
++						vc_kona_rswap_activate(vc, z, fb);
 +						dev_info_once(vc->drm.dev,
 +							"rswap show: fmt=%p4cc khrn=0x%x umem=0x%x %ux%u pitch=%u\n",
 +							&fb->format->format, show_fmt,
@@ -1355,7 +1543,16 @@
  				vc_khrn_umem_acquire(vc, bo->vc_umem_hdl);
  				vc_khrn_task_show(vc, stream_hdl, khrn_fmt,
  						  fb->width, fb->height, fb->pitches[0],
-@@ -3218,7 +4029,7 @@
+@@ -3161,6 +4150,8 @@
+ 					      stream_hdl, khrn_fmt, fb->width, fb->height,
+ 					      fb->pitches[0], bo->vc_umem_hdl, &gem->dma_addr);
+ 			}
++			if (!use_shadow)
++				vc_kona_rswap_deactivate(vc, z);
+ 		}
+ 
+ 		el = &scene.elements[scene.element_count++];
+@@ -3218,7 +4209,7 @@
  			trans |= WFC_TRANSPARENCY_GLOBAL_ALPHA;
  		el->transparency_types = trans;
  		el->global_alpha = vc_u16_alpha_to_f32_bits(ps->alpha);
@@ -1364,7 +1561,7 @@
  		el->mask_stream = 0;
  	}
  
-@@ -3305,10 +4116,24 @@
+@@ -3305,10 +4296,24 @@
  	}
  
  	if (crtc->state->event) {
@@ -1391,7 +1588,7 @@
  	}
  }
  
-@@ -3359,6 +4184,22 @@
+@@ -3359,6 +4364,22 @@
  	.atomic_update = vc_kona_plane_atomic_update,
  };
  
@@ -1414,7 +1611,7 @@
  static const struct drm_plane_funcs vc_kona_plane_funcs = {
  	.update_plane = drm_atomic_helper_update_plane,
  	.disable_plane = drm_atomic_helper_disable_plane,
-@@ -3366,18 +4207,86 @@
+@@ -3366,18 +4387,87 @@
  	.reset = drm_atomic_helper_plane_reset,
  	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
  	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
@@ -1471,7 +1668,8 @@
 +		cmd.modifier[0] = DRM_FORMAT_MOD_LINEAR;
 +	}
 +
-+	fb = drm_gem_fb_create(dev, file_priv, &cmd);
++	fb = drm_gem_fb_create_with_funcs(dev, file_priv, &cmd,
++					  &vc_kona_fb_funcs);
 +	if (IS_ERR(fb)) {
 +		struct drm_gem_object *obj;
 +		u64 bo_modifier = DRM_FORMAT_MOD_INVALID;
@@ -1504,7 +1702,15 @@
  	.atomic_check = drm_atomic_helper_check,
  	.atomic_commit = drm_atomic_helper_commit,
  };
-@@ -3443,6 +4352,13 @@
+@@ -3419,6 +4509,7 @@
+ 
+ 	drm = &vc->drm;
+ 	mutex_init(&vc->wfc_mutex);
++	INIT_DELAYED_WORK(&vc->rswap_work, vc_kona_rswap_work);
+ 	mutex_init(&vc->fb_mutex);
+ 	mutex_init(&vc->submit_mutex);
+ 	mutex_init(&vc->khst_rpc_mutex);
+@@ -3443,6 +4534,13 @@
  	if (!vc->retire_wq)
  		return -ENOMEM;
  
@@ -1518,7 +1724,7 @@
  	for (i = 0; i < VC_KONA_EXEC_SLOTS; i++) {
  		vc->slots[i].vc = vc;
  		INIT_WORK(&vc->slots[i].retire_work, vc_kona_retire_work);
-@@ -3500,7 +4416,7 @@
+@@ -3500,7 +4598,7 @@
  					       &vc_kona_plane_funcs,
  					       vc_kona_formats,
  					       ARRAY_SIZE(vc_kona_formats),
@@ -1527,7 +1733,7 @@
  		if (ret)
  			goto err_vchiq;
  
-@@ -3580,6 +4496,8 @@
+@@ -3580,6 +4678,8 @@
  	}
  err_wq:
  	destroy_workqueue(vc->retire_wq);
@@ -1536,7 +1742,7 @@
  	return ret;
  }
  
-@@ -3593,6 +4511,8 @@
+@@ -3593,6 +4693,8 @@
  	drm_atomic_helper_shutdown(&vc->drm);
  	flush_workqueue(vc->retire_wq);
  	destroy_workqueue(vc->retire_wq);

@@ -182,9 +182,9 @@ Device-flashed and boot-tested on GT-I9082:
 
 - `boot-i9082-debian-6.12.121-bcm59056-gatefix-colorfix6-1150-gpuallgcc10.img` — 7,491,584 B, SHA-256 `9a1ab5fe4ffd49811b85983d005594641e0a86e02f6e3f19df0591ece86141ee`. Direct rendering confirmed (`glxinfo -B`: VC4 V3D 2.1, Mesa 22.3.6). **Known wedge:** under submit flood (heavy local clicking/dragging or VNC) Xorg eventually blocks in D state on the firmware bulk channel after ~1200-3200 submits and the desktop/VNC freeze; recovery requires a full reboot (`dex stop` cannot kill a D-state Xorg). Latest reproduction: 2027-01-01, Xorg D-state during a dex-local touch/drag capture. Not a daily-stable image.
 
-Not yet executed on hardware:
+Tested on hardware 2027-01-01 — **unstable, do not use**:
 
-- `boot-i9082-debian-6.12.121-bcm59056-gatefix-colorfix6-1150-gpuallgcc11.img` — 7,487,488 B, SHA-256 `e8fda83f213da36ef121c5b204a9fbf9d58b9cba6fe1dd059426e9890dc601ea`. gcc10 plus WAIT-status polling in `vc_khrn_wait`. **Verify it is really the booted kernel before judging it:** `dmesg | grep KHSTWAIT` lines must contain `polls=`, and/or read back p5 and compare the SHA-256 of the first 7,487,488 bytes. gcc9 (earlier polling variant) black-screened — if gcc11 black-screens, roll back per below.
+- `boot-i9082-debian-6.12.121-bcm59056-gatefix-colorfix6-1150-gpuallgcc11.img` — 7,487,488 B, SHA-256 `e8fda83f213da36ef121c5b204a9fbf9d58b9cba6fe1dd059426e9890dc601ea`. gcc10 plus WAIT-status polling in `vc_khrn_wait`. Device result: Xorg wedged in D state at submit seq 48 (uptime 294 s, Xorg PID D-state); the unmem bulk `id=221` never completed (30 s bulk timeout, then `-ETIMEDOUT` cascade). Dump header: `submits=53 wait_ok=47 shows=22 polls=0 timeouts=5` — WAIT replies always returned `status=0` on the first try, so the polling loop never engaged and changed nothing. Same wedge signature as gcc10 (one bulk never completes), reached far earlier. Roll back to gcc10 below.
 
 Earlier `gpuallgcc5`-`gpuallgcc9` images render the desktop but wedge earlier or black-screen (gcc6/gcc9); do not use. The 1150 template image (SHA-256 `7817c839...cc5`) remains the assembly template and last-resort rollback base. Zig-built kernels do not boot on this device; only GCC-built zImages are usable.
 

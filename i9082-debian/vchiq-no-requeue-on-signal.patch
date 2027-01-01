@@ -1,0 +1,17 @@
+--- a/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_core.c
++++ b/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_core.c
+@@ -2873,7 +2873,13 @@
+ 
+ 		bulk_waiter->bulk = bulk;
+ 		do {
+-			wait_ret = wait_for_completion_interruptible_timeout(
++			/*
++			 * The bulk is already on the wire and cannot be
++			 * cancelled. Returning -EAGAIN for a signal would make
++			 * the caller queue the same data a second time and
++			 * desync the firmware's bulk stream.
++			 */
++			wait_ret = wait_for_completion_timeout(
+ 				&bulk_waiter->event, msecs_to_jiffies(1000));
+ 			if (wait_ret)
+ 				break;

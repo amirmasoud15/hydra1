@@ -60,6 +60,25 @@ if command -v xset >/dev/null 2>&1; then
   DISPLAY=:0 XAUTHORITY="$XAUTH" xset dpms force on >/dev/null 2>&1 || true
 fi
 
+# Rotate to landscape (800x480). The i9082-touchpad daemon converts raw
+# cyttsp4 absolute touches to relative motion with a rotate-left axis
+# mapping (dx=+raw_y, dy=-raw_x), so the screen must be rotate-left for
+# the cursor to follow the finger; on the portrait screen it moves
+# reversed. Override with DEX_ROTATE=right|normal (right also requires
+# flipping the daemon signs). Re-running dex just re-applies it.
+ROTATE=${DEX_ROTATE:-left}
+if [ "$ROTATE" != "normal" ] && command -v xrandr >/dev/null 2>&1; then
+  OUT=$(DISPLAY=:0 XAUTHORITY="$XAUTH" xrandr 2>/dev/null | awk '/ connected/{print $1; exit}')
+  if [ -n "$OUT" ]; then
+    if DISPLAY=:0 XAUTHORITY="$XAUTH" xrandr --output "$OUT" --rotate "$ROTATE" >/dev/null 2>&1; then
+      echo "dex: $OUT rotated $ROTATE (landscape)"
+      sleep 1
+    else
+      echo "dex: WARNING: xrandr --rotate $ROTATE failed" >&2
+    fi
+  fi
+fi
+
 # Force the panel lit: sysfs brightness can sit at 0 after boot/modeset,
 # which looks exactly like a frozen/black display even when Xorg is fine.
 for d in /sys/class/backlight/*; do

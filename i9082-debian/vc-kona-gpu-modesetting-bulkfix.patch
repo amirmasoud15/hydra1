@@ -1167,7 +1167,7 @@
  
  	for (z = 0; z < VC_KONA_NUM_PLANES; z++) {
  		struct drm_plane_state *ps;
-@@ -3090,6 +3770,9 @@
+@@ -3090,8 +3770,12 @@
  		unsigned long fflags;
  		bool has_alpha = false;
  		u32 khrn_fmt, stream_hdl, trans;
@@ -1176,8 +1176,11 @@
 +		bool swap_rb;
  		u32 src_w, src_h, dst_w, dst_h;
  		unsigned int rot;
++		u32 eff_rotation;
  		bool rot_90_270;
-@@ -3101,12 +3784,44 @@
+ 
+ 		plane = ordered[z];
+@@ -3101,12 +3785,44 @@
  		ps = plane->state;
  		fb = ps->fb;
  		gem = drm_fb_dma_get_gem_obj(fb, 0);
@@ -1224,7 +1227,7 @@
  
  		bo = to_vc_kona_bo(&gem->base);
  
-@@ -3117,34 +3832,308 @@
+@@ -3117,34 +3833,308 @@
  		if (bo_fence) {
  			if (!dma_fence_is_signaled(bo_fence))
  				dma_fence_wait_timeout(bo_fence, false,
@@ -1543,7 +1546,7 @@
  				vc_khrn_umem_acquire(vc, bo->vc_umem_hdl);
  				vc_khrn_task_show(vc, stream_hdl, khrn_fmt,
  						  fb->width, fb->height, fb->pitches[0],
-@@ -3161,6 +4150,8 @@
+@@ -3161,13 +4151,51 @@
  					      stream_hdl, khrn_fmt, fb->width, fb->height,
  					      fb->pitches[0], bo->vc_umem_hdl, &gem->dma_addr);
  			}
@@ -1552,7 +1555,61 @@
  		}
  
  		el = &scene.elements[scene.element_count++];
-@@ -3218,7 +4209,7 @@
+ 		dst_w = (u32)drm_rect_width(&ps->dst);
+ 		dst_h = (u32)drm_rect_height(&ps->dst);
+-		el->dest_rect[0] = ps->dst.x1;
+-		el->dest_rect[1] = ps->dst.y1;
++		eff_rotation = ps->rotation;
++		if (plane->type == DRM_PLANE_TYPE_CURSOR) {
++			struct drm_plane_state *prs = vc->planes[0].state;
++			u32 erot;
++			s32 hx = ps->hotspot_x, hy = ps->hotspot_y, rhx, rhy;
++
++			/* Cursor clients (legacy SetCursor ioctl via
++			 * drm_mode_cursor_universal, and modesetting atomic
++			 * cursor) never set the cursor plane rotation: it stays
++			 * ROTATE_0 while Xorg rotates the primary for landscape.
++			 * Rotate the cursor bitmap with the primary or it shows
++			 * sideways/reversed. The hotspot is in unrotated bitmap
++			 * coords (ps->dst is the requested hotspot point), so
++			 * rotate the hotspot offset into display space before
++			 * subtracting it. DRM_MODE_ROTATE_90 is 90 deg CCW,
++			 * ROTATE_270 is 90 deg CW (y-down image coords). */
++			if (prs && prs->fb && prs->crtc == crtc)
++				eff_rotation = prs->rotation;
++			erot = eff_rotation & DRM_MODE_ROTATE_MASK;
++			if (erot == DRM_MODE_ROTATE_90) { /* 90 CCW */
++				rhx = hy;
++				rhy = (s32)fb->width - 1 - hx;
++			} else if (erot == DRM_MODE_ROTATE_270) { /* 90 CW */
++				rhx = (s32)fb->height - 1 - hy;
++				rhy = hx;
++			} else if (erot == DRM_MODE_ROTATE_180) {
++				rhx = (s32)fb->width - 1 - hx;
++				rhy = (s32)fb->height - 1 - hy;
++			} else {
++				rhx = hx;
++				rhy = hy;
++			}
++			el->dest_rect[0] = ps->dst.x1 - rhx;
++			el->dest_rect[1] = ps->dst.y1 - rhy;
++		} else {
++			el->dest_rect[0] = ps->dst.x1;
++			el->dest_rect[1] = ps->dst.y1;
++		}
+ 		el->dest_rect[2] = (s32)dst_w;
+ 		el->dest_rect[3] = (s32)dst_h;
+ 
+@@ -3176,7 +4204,7 @@
+ 		el->src_rect[2] = vc_u32_16_16_to_f32_bits((u32)drm_rect_width(&ps->src));
+ 		el->src_rect[3] = vc_u32_16_16_to_f32_bits((u32)drm_rect_height(&ps->src));
+ 
+-		rot = drm_rotation_simplify(ps->rotation,
++		rot = drm_rotation_simplify(eff_rotation,
+ 					    DRM_MODE_ROTATE_0 | DRM_MODE_ROTATE_90 |
+ 					    DRM_MODE_ROTATE_180 | DRM_MODE_ROTATE_270 |
+ 					    DRM_MODE_REFLECT_Y);
+@@ -3218,7 +4246,7 @@
  			trans |= WFC_TRANSPARENCY_GLOBAL_ALPHA;
  		el->transparency_types = trans;
  		el->global_alpha = vc_u16_alpha_to_f32_bits(ps->alpha);
@@ -1561,7 +1618,7 @@
  		el->mask_stream = 0;
  	}
  
-@@ -3305,10 +4296,24 @@
+@@ -3305,10 +4333,24 @@
  	}
  
  	if (crtc->state->event) {
@@ -1588,7 +1645,7 @@
  	}
  }
  
-@@ -3327,6 +4332,7 @@
+@@ -3327,6 +4369,7 @@
  	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
  	.enable_vblank = vc_kona_crtc_enable_vblank,
  	.disable_vblank = vc_kona_crtc_disable_vblank,
@@ -1596,7 +1653,7 @@
  };
  
  static int vc_kona_plane_atomic_check(struct drm_plane *plane,
-@@ -3359,6 +4365,22 @@
+@@ -3359,6 +4402,22 @@
  	.atomic_update = vc_kona_plane_atomic_update,
  };
  
@@ -1619,7 +1676,7 @@
  static const struct drm_plane_funcs vc_kona_plane_funcs = {
  	.update_plane = drm_atomic_helper_update_plane,
  	.disable_plane = drm_atomic_helper_disable_plane,
-@@ -3366,18 +4388,87 @@
+@@ -3366,18 +4425,87 @@
  	.reset = drm_atomic_helper_plane_reset,
  	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
  	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
@@ -1710,7 +1767,16 @@
  	.atomic_check = drm_atomic_helper_check,
  	.atomic_commit = drm_atomic_helper_commit,
  };
-@@ -3419,6 +4510,7 @@
+@@ -3386,7 +4514,7 @@
+ 
+ static const struct drm_driver vc_kona_drm_driver = {
+ 	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC |
+-			   DRIVER_RENDER | DRIVER_SYNCOBJ,
++			   DRIVER_RENDER | DRIVER_SYNCOBJ | DRIVER_CURSOR_HOTSPOT,
+ 	.ioctls = vc_kona_drm_ioctls,
+ 	.num_ioctls = ARRAY_SIZE(vc_kona_drm_ioctls),
+ 	.fops = &vc_kona_drm_fops,
+@@ -3419,6 +4547,7 @@
  
  	drm = &vc->drm;
  	mutex_init(&vc->wfc_mutex);
@@ -1718,7 +1784,7 @@
  	mutex_init(&vc->fb_mutex);
  	mutex_init(&vc->submit_mutex);
  	mutex_init(&vc->khst_rpc_mutex);
-@@ -3443,6 +4535,13 @@
+@@ -3443,6 +4572,13 @@
  	if (!vc->retire_wq)
  		return -ENOMEM;
  
@@ -1732,7 +1798,7 @@
  	for (i = 0; i < VC_KONA_EXEC_SLOTS; i++) {
  		vc->slots[i].vc = vc;
  		INIT_WORK(&vc->slots[i].retire_work, vc_kona_retire_work);
-@@ -3493,21 +4592,31 @@
+@@ -3493,21 +4629,31 @@
  
  	vc->num_planes = vc->wfc_ready ? VC_KONA_NUM_PLANES : 1;
  	for (i = 0; i < vc->num_planes; i++) {
@@ -1768,7 +1834,17 @@
  						       VC_KONA_NUM_PLANES - 1);
  			drm_plane_create_alpha_property(&vc->planes[i]);
  			drm_plane_create_blend_mode_property(&vc->planes[i],
-@@ -3580,6 +4689,8 @@
+@@ -3522,7 +4668,8 @@
+ 		}
+ 	}
+ 
+-	ret = drm_crtc_init_with_planes(drm, &vc->crtc, &vc->planes[0], NULL,
++	ret = drm_crtc_init_with_planes(drm, &vc->crtc, &vc->planes[0],
++					vc->num_planes > 1 ? &vc->planes[1] : NULL,
+ 					&vc_kona_crtc_funcs, NULL);
+ 	if (ret)
+ 		goto err_vchiq;
+@@ -3580,6 +4727,8 @@
  	}
  err_wq:
  	destroy_workqueue(vc->retire_wq);
@@ -1777,7 +1853,7 @@
  	return ret;
  }
  
-@@ -3593,6 +4704,8 @@
+@@ -3593,6 +4742,8 @@
  	drm_atomic_helper_shutdown(&vc->drm);
  	flush_workqueue(vc->retire_wq);
  	destroy_workqueue(vc->retire_wq);

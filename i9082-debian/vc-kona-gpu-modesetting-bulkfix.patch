@@ -766,6 +766,27 @@
  	return ret;
  }
  
+@@ -2854,16 +3209,16 @@
+ 	switch (drm_fmt) {
+ 	case DRM_FORMAT_ABGR8888:
+ 		*has_alpha = true;
+-		return KHRN_FMT_ABGR_8888_RSO;
++		return KHRN_FMT_ARGB_8888_RSO;
+ 	case DRM_FORMAT_XBGR8888:
+ 		*has_alpha = false;
+-		return KHRN_FMT_XBGR_8888_RSO;
++		return KHRN_FMT_XRGB_8888_RSO;
+ 	case DRM_FORMAT_ARGB8888:
+ 		*has_alpha = true;
+-		return KHRN_FMT_ARGB_8888_RSO;
++		return KHRN_FMT_ABGR_8888_RSO;
+ 	case DRM_FORMAT_XRGB8888:
+ 		*has_alpha = false;
+-		return KHRN_FMT_XRGB_8888_RSO;
++		return KHRN_FMT_XBGR_8888_RSO;
+ 	case DRM_FORMAT_RGB565:
+ 		*has_alpha = false;
+ 		return KHRN_FMT_RGB_565_RSO;
 @@ -2906,6 +3261,30 @@
  	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
  };

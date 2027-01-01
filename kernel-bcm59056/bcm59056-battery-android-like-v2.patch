@@ -1,0 +1,59 @@
+# Source equivalent of BinPatch2 (see i9082-debian/README.md).
+# Delta on top of the zhaf bcm59056-battery.c ICC-sequence fixes
+# (USB_EN off -> ICC write/readback -> on, disconnect USB_EN off,
+# CURRENT_NOW -ENODATA) that makes charging follow stock Android
+# (bcmpmu-accy + bcmpmu-em on baffin):
+#   - DCP: stock board cap PMU_CHRGR_TYPE_DCP = 1500 mA (code 0x09)
+#     instead of the zhaf hardcoded 900 mA (0x06); falls back to
+#     900 mA outside 0..45 C battery temp (last_temp_dC, dC units).
+#   - VFLOAT (reg 0x46, mask 0x1f) written on every SDP/DCP attach:
+#     0x10 = 4300 mV, matching this device's 4.3 V cell. Stock EM
+#     writes its max_vfloat the same way (4200 mV / 0x0e for a
+#     stock 4.2 V cell -- change BCM59056_VFLOAT_4300MV to 0x0e
+#     if a 4.2 V cell is ever fitted).
+# The shipped deliverable is the binary patch of the original GCC
+# kernel (same cave_icc logic); this patch is for a future clean
+# kernel rebuild and is not by itself boot-verified.
+--- a/drivers/power/bcm59056-battery.c
++++ b/drivers/power/bcm59056-battery.c
+@@ -27,6 +27,10 @@
+ #define BCM59056_CHRGR_ICC_FC_MASK	0x0F
+ #define BCM59056_ICC_FC_500MA		0x02
+ #define BCM59056_ICC_FC_900MA		0x06
++#define BCM59056_ICC_FC_1500MA		0x09
++#define BCM59056_REG_CHRGR_VFLOAT		0x46
++#define BCM59056_VFLOAT_MASK		0x1F
++#define BCM59056_VFLOAT_4300MV		0x10
+ #define BCM59056_REG_ENV1		0xE9
+ #define BCM59056_REG_ENV2		0xEA
+ #define BCM59056_ENV2_P_UBPD_CHR	BIT(1)
+@@ -695,17 +699,26 @@
+ 
+ 		if (dcp) {
+ 			bat->ac_online = true;
+-			bat->chg_current_ua = 900000;
+-			icc_val = BCM59056_ICC_FC_900MA;
++			if (bat->last_temp_dC >= 0 && bat->last_temp_dC <= 450) {
++				bat->chg_current_ua = 1500000;
++				icc_val = BCM59056_ICC_FC_1500MA;
++			} else {
++				bat->chg_current_ua = 900000;
++				icc_val = BCM59056_ICC_FC_900MA;
++			}
++			regmap_update_bits(bat->mfd->regmap_pri, BCM59056_REG_CHRGR_VFLOAT,
++						   BCM59056_VFLOAT_MASK, BCM59056_VFLOAT_4300MV);
+ 			regmap_update_bits(bat->mfd->regmap_pri, BCM59056_REG_MBCCTRL10,
+ 					   BCM59056_CHRGR_ICC_FC_MASK, icc_val);
+ 			regmap_update_bits(bat->mfd->regmap_pri, BCM59056_REG_MBCCTRL3,
+ 					   BCM59056_CHRGR_USB_EN, BCM59056_CHRGR_USB_EN);
+-			dev_info(bat->dev, "MUIC: AC DCP charger (900 mA)\n");
++			dev_info(bat->dev, "MUIC: AC DCP charger (%u mA)\n", bat->chg_current_ua / 1000);
+ 		} else if (sdp) {
+ 			bat->ac_online = false;
+ 			bat->chg_current_ua = 500000;
+ 			icc_val = BCM59056_ICC_FC_500MA;
++			regmap_update_bits(bat->mfd->regmap_pri, BCM59056_REG_CHRGR_VFLOAT,
++						   BCM59056_VFLOAT_MASK, BCM59056_VFLOAT_4300MV);
+ 			regmap_update_bits(bat->mfd->regmap_pri, BCM59056_REG_MBCCTRL10,
+ 					   BCM59056_CHRGR_ICC_FC_MASK, icc_val);
+ 			regmap_update_bits(bat->mfd->regmap_pri, BCM59056_REG_MBCCTRL3,

@@ -1,0 +1,56 @@
+Integration patch for a mainline-style 6.12 tree (drivers/mfd/bcm590xx.c
++ drivers/power/supply/{Kconfig,Makefile}). Apply with
+`git apply integration.patch` from the kernel top directory, after
+copying bcm59056-charger.c into drivers/power/supply/.
+
+NOTE for the existing local 6.12.121 (zhaf) tree: its bcm590xx MFD
+driver most likely already registers a "bcm59056-charger" cell (that is
+where bcm59056_apply_extcon_state() lives today). In that case skip the
+mfd hunk and only add the Kconfig/Makefile entries, then set
+CONFIG_CHARGER_BCM59056=y and disable the old driver symbol — the two
+drivers register identically named power_supply devices ("charger",
+"usb") and must not both be built in.
+
+--- a/drivers/mfd/bcm590xx.c
++++ b/drivers/mfd/bcm590xx.c
+@@ -20,6 +20,9 @@
+ static const struct mfd_cell bcm590xx_devs[] = {
+ 	{
+ 		.name = "bcm590xx-vregs",
+ 	},
++	{
++		.name = "bcm59056-charger",
++	},
+ };
+ 
+ static const struct regmap_config bcm590xx_regmap_config_pri = {
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -928,6 +928,17 @@ config CHARGER_BD99954
+ 	  information and altering charger configurations from the ROHM
+ 	  BD99954 charger IC.
+ 
++config CHARGER_BCM59056
++	tristate "Broadcom BCM59056 charger and fuel-gauge current"
++	depends on MFD_BCM590XX && OF
++	select POWER_SUPPLY
++	select EXTCON
++	help
++	  Charger programming and coulomb-counter current for the
++	  BCM59056 PMU (Samsung GT-I9082), ported from the stock
++	  Android bcmpmu-chrgr.c/bcmpmu-em.c drivers. Say M to
++	  build it as a module.
++
+ config CHARGER_WILCO
+ 	tristate "Wilco EC based charger for ChromeOS"
+ 	depends on WILCO_EC
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -109,6 +109,7 @@ obj-$(CONFIG_CHARGER_SC2731)	+= sc2731_charger.o
+ obj-$(CONFIG_FUEL_GAUGE_SC27XX)	+= sc27xx_fuel_gauge.o
+ obj-$(CONFIG_CHARGER_UCS1002)	+= ucs1002_power.o
+ obj-$(CONFIG_CHARGER_BD99954)	+= bd99954-charger.o
++obj-$(CONFIG_CHARGER_BCM59056)	+= bcm59056-charger.o
+ obj-$(CONFIG_CHARGER_WILCO)	+= wilco-charger.o
+ obj-$(CONFIG_RN5T618_POWER)	+= rn5t618_power.o
+ obj-$(CONFIG_BATTERY_ACER_A500)	+= acer_a500_battery.o

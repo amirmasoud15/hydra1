@@ -1,0 +1,27 @@
+--- a/drivers/gpu/drm/drm_fourcc.c
++++ b/drivers/gpu/drm/drm_fourcc.c
+@@ -83,7 +83,8 @@
+ 	case 32:
+ 		switch (depth) {
+ 		case 24:
+-			fmt = DRM_FORMAT_XRGB8888;
++			/* i9082 colorfix6 (v5): WFC firmware expects byte0=R; XBGR puts R in byte0 */
++			fmt = DRM_FORMAT_XBGR8888;
+ 			break;
+ 		case 30:
+ 			fmt = DRM_FORMAT_XRGB2101010;
+--- a/drivers/gpu/drm/drm_fb_helper.c
++++ b/drivers/gpu/drm/drm_fb_helper.c
+@@ -1139,9 +1139,10 @@
+ 		var->transp.offset = 0;
+ 		break;
+ 	case 24:
+-		var->red.offset = 16;
++		/* i9082 colorfix6 (v6): match XBGR8888 layout (R at bit 0) */
++		var->red.offset = 0;
+ 		var->green.offset = 8;
+-		var->blue.offset = 0;
++		var->blue.offset = 16;
+ 		var->red.length = 8;
+ 		var->green.length = 8;
+ 		var->blue.length = 8;

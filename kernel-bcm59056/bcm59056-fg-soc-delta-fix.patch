@@ -1,0 +1,62 @@
+diff --git a/drivers/power/supply/bcm59056-battery.c b/drivers/power/supply/bcm59056-battery.c
+index f522908..b081634 100644
+--- a/drivers/power/supply/bcm59056-battery.c
++++ b/drivers/power/supply/bcm59056-battery.c
+@@ -109,6 +109,10 @@ struct bcm59056_battery {
+ 	int soc_x100;		/* 0..10000 (0.01% units) */
+ 	bool soc_initialized;
+ 	bool fg_enabled;
++	s32 fg_prev_acc;
++	u32 fg_prev_cnt;
++	u32 fg_prev_slpcnt;
++	bool fg_prev_valid;
+ 	bool last_usb_online;
+ 	bool last_ac_online;
+ 	bool ac_online;
+@@ -384,11 +388,41 @@ static int bcm59056_fg_read_sample(struct bcm59056_battery *bat,
+ 	if (!cnt && !slpcnt)
+ 		return -EAGAIN;
+ 
+-	actacc = (s64)acc * BCM59056_FG_SMPL_RATE_MS * BCM59056_FG_FACTOR;
+-	slpacc = (s64)slpcnt * BCM59056_FG_SLP_RATE_MS * BCM59056_FG_SLP_CURR_UA;
+-	delta_mas = div_s64(actacc - slpacc, 1000000);
+-	total_ms = (s64)slpcnt * BCM59056_FG_SLP_RATE_MS +
+-		   (s64)cnt * BCM59056_FG_SMPL_RATE_MS;
++	/*
++	 * The hardware accumulator and counters are free-running since FG
++	 * enable; reading them does not reset them. Convert this absolute
++	 * sample into a per-interval delta against the previous read, or
++	 * callers integrating it every poll inflate |SOC| without bound
++	 * (SOC rails to 0/100 depending on net current since boot). The
++	 * first successful sample only establishes the baseline.
++	 */
++	if (!bat->fg_prev_valid) {
++		bat->fg_prev_acc = acc;
++		bat->fg_prev_cnt = cnt;
++		bat->fg_prev_slpcnt = slpcnt;
++		bat->fg_prev_valid = true;
++		return -EAGAIN;
++	}
++
++	{
++		s32 dacc = (s32)(((u32)acc - (u32)bat->fg_prev_acc) & 0x3FFFFFF);
++		u32 dcnt = (cnt - bat->fg_prev_cnt) & 0xFFFF;
++		u32 dslpcnt = (slpcnt - bat->fg_prev_slpcnt) & 0xFFFF;
++
++		if (dacc & 0x2000000)
++			dacc -= 0x4000000;
++
++		bat->fg_prev_acc = acc;
++		bat->fg_prev_cnt = cnt;
++		bat->fg_prev_slpcnt = slpcnt;
++
++		actacc = (s64)dacc * BCM59056_FG_SMPL_RATE_MS * BCM59056_FG_FACTOR;
++		slpacc = (s64)dslpcnt * BCM59056_FG_SLP_RATE_MS *
++			 BCM59056_FG_SLP_CURR_UA;
++		delta_mas = div_s64(actacc - slpacc, 1000000);
++		total_ms = (s64)dslpcnt * BCM59056_FG_SLP_RATE_MS +
++			   (s64)dcnt * BCM59056_FG_SMPL_RATE_MS;
++	}
+ 
+ 	*out_mas = (int)delta_mas;
+ 	if (total_ms > 0)

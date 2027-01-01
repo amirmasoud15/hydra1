@@ -1,0 +1,5 @@
+# Shell scripts must keep LF endings everywhere (TWRP/BusyBox on the
+# phone cannot run CRLF scripts); prevents Windows checkouts (Git for
+# Windows autocrlf) from converting them.
+*.sh text eol=lf
+

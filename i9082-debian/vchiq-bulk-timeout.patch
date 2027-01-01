@@ -1,0 +1,177 @@
+--- a/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_arm.c
++++ b/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_arm.c
+@@ -25,6 +25,7 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/rcupdate.h>
+ #include <linux/delay.h>
++#include <linux/jiffies.h>
+ #include <linux/slab.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+@@ -1182,6 +1183,7 @@
+ 		    unsigned int size, void *userdata, enum vchiq_bulk_mode mode)
+ {
+ 	int ret;
++	unsigned long deadline = jiffies + msecs_to_jiffies(10000);
+ 
+ 	while (1) {
+ 		switch (mode) {
+@@ -1203,11 +1205,26 @@
+ 		/*
+ 		 * vchiq_*_bulk_transfer() may return -EAGAIN, so we need
+ 		 * to implement a retry mechanism since this function is
+-		 * supposed to block until queued
++		 * supposed to block until queued. Bound the retry: a
++		 * pending fatal signal or a 10s deadline must end it
++		 * instead of spinning in kernel forever (-EAGAIN is meant
++		 * to be retried after returning to user context).
+ 		 */
+ 		if (ret != -EAGAIN)
+ 			break;
+ 
++		if (fatal_signal_pending(current)) {
++			ret = -EINTR;
++			break;
++		}
++		if (time_after(jiffies, deadline)) {
++			dev_err_ratelimited(instance->state->dev,
++					    "vchiq bulk transmit timed out (handle %u, size %u)\n",
++					    handle, size);
++			ret = -ETIMEDOUT;
++			break;
++		}
++
+ 		msleep(1);
+ 	}
+ 
+@@ -1220,6 +1237,7 @@
+ 		       enum vchiq_bulk_mode mode)
+ {
+ 	int ret;
++	unsigned long deadline = jiffies + msecs_to_jiffies(10000);
+ 
+ 	while (1) {
+ 		switch (mode) {
+@@ -1241,11 +1259,26 @@
+ 		/*
+ 		 * vchiq_*_bulk_transfer() may return -EAGAIN, so we need
+ 		 * to implement a retry mechanism since this function is
+-		 * supposed to block until queued
++		 * supposed to block until queued. Bound the retry: a
++		 * pending fatal signal or a 10s deadline must end it
++		 * instead of spinning in kernel forever (-EAGAIN is meant
++		 * to be retried after returning to user context).
+ 		 */
+ 		if (ret != -EAGAIN)
+ 			break;
+ 
++		if (fatal_signal_pending(current)) {
++			ret = -EINTR;
++			break;
++		}
++		if (time_after(jiffies, deadline)) {
++			dev_err_ratelimited(instance->state->dev,
++					    "vchiq bulk receive timed out (handle %u, size %u)\n",
++					    handle, size);
++			ret = -ETIMEDOUT;
++			break;
++		}
++
+ 		msleep(1);
+ 	}
+ 
+--- a/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_core.c
++++ b/drivers/staging/vc04_services/interface/vchiq_arm/vchiq_core.c
+@@ -8,6 +8,7 @@
+ #include <linux/kthread.h>
+ #include <linux/wait.h>
+ #include <linux/delay.h>
++#include <linux/jiffies.h>
+ #include <linux/slab.h>
+ #include <linux/kref.h>
+ #include <linux/rcupdate.h>
+@@ -2774,11 +2775,23 @@
+ 		return -EAGAIN;
+ 
+ 	if (queue->local_insert == queue->remove + VCHIQ_NUM_SERVICE_BULKS) {
++		unsigned long deadline = jiffies + msecs_to_jiffies(10000);
++
+ 		VCHIQ_SERVICE_STATS_INC(service, bulk_stalls);
+ 		do {
++			long wait_ret;
++
+ 			mutex_unlock(&service->bulk_mutex);
+-			if (wait_for_completion_interruptible(&service->bulk_remove_event))
++			wait_ret = wait_for_completion_interruptible_timeout(
++				&service->bulk_remove_event, msecs_to_jiffies(100));
++			if (wait_ret < 0)
+ 				return -EAGAIN;
++			if (!wait_ret && time_after(jiffies, deadline)) {
++				dev_err_ratelimited(state->dev,
++						    "core: bulk queue full timeout (service %d)\n",
++						    state->id);
++				return -ETIMEDOUT;
++			}
+ 			if (mutex_lock_killable(&service->bulk_mutex))
+ 				return -EAGAIN;
+ 		} while (queue->local_insert == queue->remove +
+@@ -2854,13 +2867,39 @@
+ 		state->id, service->localport, dir_char, queue->local_insert,
+ 		queue->remote_insert, queue->process);
+ 
+-        if (bulk_waiter) {
+-                bulk_waiter->bulk = bulk;
+-                if (wait_for_completion_interruptible(&bulk_waiter->event))
+-                        status = -EAGAIN;
+-                else if (bulk_waiter->actual == VCHIQ_BULK_ACTUAL_ABORTED)
+-                        status = -EINVAL;
+-        }
++	if (bulk_waiter) {
++		unsigned long deadline = jiffies + msecs_to_jiffies(10000);
++		long wait_ret = 0;
++
++		bulk_waiter->bulk = bulk;
++		do {
++			wait_ret = wait_for_completion_interruptible_timeout(
++				&bulk_waiter->event, msecs_to_jiffies(1000));
++			if (wait_ret)
++				break;
++		} while (!time_after(jiffies, deadline));
++
++		if (wait_ret < 0) {
++			status = -EAGAIN;
++		} else if (!wait_ret) {
++			/*
++			 * Firmware never completed this bulk. Detach the
++			 * waiter under bulk_waiter_spinlock (same pattern as
++			 * vchiq_blocking_bulk_transfer) so the completer can
++			 * no longer touch the waiter once we return, then fail
++			 * instead of sleeping forever.
++			 */
++			spin_lock(&state->bulk_waiter_spinlock);
++			bulk->userdata = NULL;
++			spin_unlock(&state->bulk_waiter_spinlock);
++			dev_err_ratelimited(state->dev,
++					    "core: bulk %c transfer timed out (service %d, size %d)\n",
++					    dir_char, state->id, size);
++			status = -ETIMEDOUT;
++		} else if (bulk_waiter->actual == VCHIQ_BULK_ACTUAL_ABORTED) {
++			status = -EINVAL;
++		}
++	}
+ 
+ 	return status;
+ 
+--- a/drivers/gpu/drm/broadcom/vc_kona_drm.c
++++ b/drivers/gpu/drm/broadcom/vc_kona_drm.c
+@@ -1151,6 +1151,10 @@
+ 	if (!ret)
+ 		ret = vchiq_bulk_transmit(vc->vchiq_inst, vc->khst_svc, back, back_len,
+ 					  NULL, VCHIQ_BULK_MODE_BLOCKING);
++	if (ret)
++		dev_err_ratelimited(vc->drm.dev,
++				    "khst unmem bulk transmit failed (%d, front=%u back=%u)\n",
++				    ret, front_len, back_len);
+ 	vchiq_release_service(vc->vchiq_inst, vc->khst_svc);
+ 	return ret;
+ }

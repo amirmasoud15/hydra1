@@ -1,0 +1,11 @@
+[Unit]
+Description=Clear Samsung INFORM reboot mailbox (INFORM2/INFORM3)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/i9082-clear-reboot-mode
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

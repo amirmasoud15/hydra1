@@ -1,0 +1,702 @@
+/// telmgr.blood - Milestone 1: read-only SIM queries over Broadcom CAPI2 RPC (BCM28155).
+///
+/// Blood port of ../telmgr.c (same CLI, same queries, same safety steps).
+/// Protocol sources are unchanged: ioctl ABI from the GT-I9082 kernel
+/// (rpc_ipc_kernel.{c,h}), message IDs from taskmsgs.h, request envelope
+/// and payloads from the stock libcapi2/librpc/libbrcm_ril disassembly.
+///
+/// The ioctl request numbers and struct layouts below are the phone's
+/// 32-bit ARM ABI, hard-coded as numbers/byte offsets so they stay exact
+/// whatever the host word size is. Two ioctls embed a user pointer
+/// (READ_BUFFER, TX_BUFFER); those go through the telmgr_sys.c shim
+/// because Blood std offers no way to take a buffer's address.
+///
+/// Build (on a host with the Blood toolchain, Linux x86-64 or arm64):
+///   blood build . -o telmgr-blood
+/// It does NOT run on the GT-I9082 itself: Blood has no 32-bit ARM
+/// target. See README.md in this folder.
+namespace telmgr
+
+/// Device calls std.os.Libc does not bind: mmap of the IPC window, and the
+/// two pointer-carrying ioctls (see telmgr_sys.c).
+extern service DevSys {
+    fn mmap(addr: std.ffi.MutPtr<u8>, len: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> std.ffi.MutPtr<u8> = "mmap"
+    fn munmap(ptr: std.ffi.MutPtr<u8>, len: u64) -> i32 fails { std.os.Errno } = "munmap"
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
+    fn read_buffer(fd: i32, req: u64, id: u32, mut out: [u8], len: u32, handle: u32) -> i32 fails { std.os.Errno } = "telmgr_read_buffer"
+    fn tx_buffer(fd: i32, req: u64, id: u32, iftype: u32, channel: u32, handle: u32, ctx1: u32, ctx2: u32, msg: [u8], len: u32) -> i32 fails { std.os.Errno } = "telmgr_tx_buffer"
+}
+
+// ioctl request numbers of the phone's 32-bit ABI:
+// _IOWR(0xFA, nr, size32) = 0xC0000000 | size32 << 16 | 0xFA00 | nr.
+priv const REQ_REGISTER: u64 = 0xC014FA01
+priv const REQ_FREE: u64 = 0xC00CFA03
+priv const REQ_RX: u64 = 0xC028FA04
+priv const REQ_READ: u64 = 0xC01CFA05
+priv const REQ_CMD: u64 = 0xC01CFA09
+priv const REQ_POLL: u64 = 0xC00CFA0A
+priv const REQ_DEREGISTER: u64 = 0xC008FA0B
+priv const REQ_ALLOC_PTR: u64 = 0xC01CFA0E
+priv const REQ_TX: u64 = 0xC01CFA0F
+
+priv const CMD_GET_MAX_IPC_SIZE: u32 = 11
+priv const IF_CAPI2: u32 = 0
+priv const TXSZ: u32 = 2048
+priv const RXMAX: u32 = 65536
+
+// errno codes (Linux): EINTR and the register loop's EBUSY.
+priv const ERR_EINTR: i64 = 4
+priv const ERR_EAGAIN: i64 = 11
+priv const ERR_EBUSY: i64 = 16
+
+// Query kinds, same numbering as telmgr.c.
+priv const Q_PIN_REQUIRED: u64 = 0
+priv const Q_PRESENT: u64 = 1
+priv const Q_PIN_STATUS: u64 = 2
+priv const Q_IMSI: u64 = 3
+priv const Q_ICCID: u64 = 4
+
+fn query_name(q: u64) -> str {
+    match q {
+        0u64 => "SIM_PIN_REQUIRED",
+        1u64 => "SIM_PRESENT",
+        2u64 => "SIM_PIN_STATUS",
+        3u64 => "SIM_IMSI",
+        _ => "SIM_ICCID",
+    }
+}
+
+fn query_req(q: u64) -> u32 {
+    match q {
+        0u64 => 0x405A,
+        1u64 => 0x4060,
+        2u64 => 0x408C,
+        3u64 => 0x4090,
+        _ => 0x40D4,
+    }
+}
+
+fn query_rsp(q: u64) -> u32 {
+    match q {
+        0u64 => 0x405B,
+        1u64 => 0x4061,
+        2u64 => 0x408D,
+        3u64 => 0x4091,
+        _ => 0x40D5,
+    }
+}
+
+/// Everything telmgr.c kept in file-scope statics, in one hand-passed struct
+/// (Blood has no mutable globals).
+struct TxState {
+    fd: i32,
+    cid: u32,
+    tid: u32,
+    shm: std.ffi.MutPtr<u8>,
+    shm_len: u64,
+    rxbuf: Vec<u8>,
+}
+
+struct Sim {
+    have: [bool; 5],
+    val: [u32; 5],
+    imsi: [u8; 17],
+    iccid: [u8; 22],
+}
+
+/// "[sec.mmm] msg" on stderr, like telmgr.c's logf_ but on the monotonic
+/// clock (std.sys.Clock.now) instead of CLOCK_MONOTONIC.
+fn log_line(s: str) needs { std.sys.Stdio, std.sys.Clock } {
+    let ns = std.sys.Clock.now()
+    let sec = ns / 1000000000u64
+    let ms = (ns / 1000000u64) % 1000u64
+    std.sys.Stdio.eprintln("[$sec.$ms] $s")
+}
+
+fn hexd(d: u8) -> u8 {
+    match d {
+        0u8 => 48u8,
+        1u8 => 49u8,
+        2u8 => 50u8,
+        3u8 => 51u8,
+        4u8 => 52u8,
+        5u8 => 53u8,
+        6u8 => 54u8,
+        7u8 => 55u8,
+        8u8 => 56u8,
+        9u8 => 57u8,
+        10u8 => 97u8,
+        11u8 => 98u8,
+        12u8 => 99u8,
+        13u8 => 100u8,
+        14u8 => 101u8,
+        _ => 102u8,
+    }
+}
+
+fn hexch(b: u8) -> str {
+    let a: [u8; 1] = [b]
+    try std.text.from_utf8_slice(a) ?? ""
+}
+
+/// Lowercase hex of v, left-padded with zeros to width (like %0widthx).
+fn hexn(v: u64, width: u64) -> str {
+    let ds: Vec<u8> = []
+    loop (x: u64 = v) {
+        ds.push(hexd((x % 16u64).to_u8()))
+        if x < 16u64 { break }
+        continue(x / 16u64)
+    }
+    let out: str = ""
+    loop (i: u64 = 0) {
+        if i + ds.len() < width {
+            out.push("0")
+            continue(i + 1)
+        }
+        break
+    }
+    loop (j: u64 = 0) {
+        if j >= ds.len() { break }
+        out.push(hexch(ds[ds.len() - 1u64 - j]))
+        continue(j + 1)
+    }
+    out
+}
+
+fn hexdump(tag: str, p: [u8], n: u64) needs { std.sys.Stdio, std.sys.Clock } {
+    log_line("  $tag ($n bytes)")
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let line: str = "    ${hexn(i, 4u64)}:"
+        loop (j: u64 = 0) {
+            let k = i + j
+            if j >= 16u64 || k >= n { break }
+            line.push(" ${hexn(p[k].to_u64(), 2u64)}")
+            continue(j + 1)
+        }
+        log_line(line)
+        continue(i + 16u64)
+    }
+}
+
+// ---- 32-bit little-endian struct packing inside std.os.SockValue ----
+// SockValue is std's 128-byte ioctl buffer; our structs are at most 40
+// bytes, so each layout is written at its 32-bit offsets and read back
+// the same way (the phone kernel copies exactly the struct size).
+
+fn put32le(mut v: std.os.SockValue, at: u64, x: u32) {
+    v.bytes[at] = (x & 0xFFu32).to_u8()
+    v.bytes[at + 1u64] = ((x >> 8u32) & 0xFFu32).to_u8()
+    v.bytes[at + 2u64] = ((x >> 16u32) & 0xFFu32).to_u8()
+    v.bytes[at + 3u64] = ((x >> 24u32) & 0xFFu32).to_u8()
+}
+
+fn put16le(mut v: std.os.SockValue, at: u64, x: u32) {
+    v.bytes[at] = (x & 0xFFu32).to_u8()
+    v.bytes[at + 1u64] = ((x >> 8u32) & 0xFFu32).to_u8()
+}
+
+fn get32le(v: std.os.SockValue, at: u64) -> u32 {
+    v.bytes[at].to_u64().to_u32() | (v.bytes[at + 1u64].to_u64().to_u32() << 8u32) | (v.bytes[at + 2u64].to_u64().to_u32() << 16u32) | (v.bytes[at + 3u64].to_u64().to_u32() << 24u32)
+}
+
+fn log_xok(name: str, req: u64) needs { std.sys.Stdio, std.sys.Clock } {
+    log_line("ioctl $name (0x${hexn(req, 8u64)}) ok")
+}
+
+fn log_xfail(name: str, req: u64, e: std.os.Errno) needs { std.sys.Stdio, std.sys.Clock } {
+    log_line("ioctl $name (0x${hexn(req, 8u64)}) FAILED: ${e.message()} (${e.code})")
+}
+
+/// One std.os.Libc.ioctl through a SockValue. Returns (ok, errno code,
+/// value after the call). Successful polls stay silent, like telmgr.c.
+fn xioctl(fd: i32, req: u64, mut v: std.os.SockValue, name: str) -> (bool, i64, std.os.SockValue) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } {
+    let r = try std.os.Libc.ioctl(fd, req, mut v)
+    match r {
+        .Ok(_) => {
+            if req != REQ_POLL { log_xok(name, req) }
+            (true, 0, v)
+        }
+        .Err(e) => {
+            log_xfail(name, req, e)
+            (false, e.code, v)
+        }
+    }
+}
+
+/// The same logging for the shim ioctls, which take plain arguments.
+fn shim_ok(r: Result<i32, std.os.Errno>, name: str, req: u64) -> bool needs { std.sys.Stdio, std.sys.Clock } {
+    match r {
+        .Ok(_) => {
+            log_xok(name, req)
+            true
+        }
+        .Err(e) => {
+            log_xfail(name, req, e)
+            false
+        }
+    }
+}
+
+// ---- XDR: every integer, enum and uint8 is one big-endian 32-bit word ----
+
+fn put32be(mut buf: Vec<u8>, v: u64) {
+    buf.push(((v >> 24u64) & 0xFFu64).to_u8())
+    buf.push(((v >> 16u64) & 0xFFu64).to_u8())
+    buf.push(((v >> 8u64) & 0xFFu64).to_u8())
+    buf.push((v & 0xFFu64).to_u8())
+}
+
+fn get32be(buf: [u8], mut pos: u64, mut bad: bool) -> u32 {
+    if pos + 4u64 > buf.len() {
+        bad = true
+        return 0u32
+    }
+    let v: u32 = (buf[pos].to_u64().to_u32() << 24u32) | (buf[pos + 1u64].to_u64().to_u32() << 16u32) | (buf[pos + 2u64].to_u64().to_u32() << 8u32) | buf[pos + 3u64].to_u64().to_u32()
+    pos += 4u64
+    v
+}
+
+fn get_opaque(buf: [u8], mut pos: u64, mut bad: bool, mut out: [u8], n: u64) {
+    let padded = (n + 3u64) & ~3u64
+    if pos + padded > buf.len() {
+        bad = true
+        return
+    }
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        out[i] = buf[pos + i]
+        continue(i + 1)
+    }
+    pos += padded
+}
+
+/// RPC_InternalMsg_t { msgType, clientIndex, tid, clientID, msgId,
+///   ptr -> CAPI2_ReqRep_t { clientId, reqId, rspId, result,
+///                           ClientInfo{clientId, tid, ref, simId, tid}, args },
+///   reqXdrClientId }.  The Milestone 1 queries take no args.
+fn build_request(cid: u32, q: u64, sim: u64, tid: u32, refv: u32) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    put32be(mut buf, 0u64)
+    put32be(mut buf, 1u64)
+    put32be(mut buf, tid.to_u64())
+    put32be(mut buf, cid.to_u64())
+    put32be(mut buf, query_req(q).to_u64())
+    put32be(mut buf, 1u64)
+    put32be(mut buf, cid.to_u64())
+    put32be(mut buf, query_req(q).to_u64())
+    put32be(mut buf, query_rsp(q).to_u64())
+    put32be(mut buf, 0u64)
+    put32be(mut buf, cid.to_u64())
+    put32be(mut buf, tid.to_u64())
+    put32be(mut buf, refv.to_u64())
+    put32be(mut buf, sim)
+    put32be(mut buf, tid.to_u64())
+    put32be(mut buf, cid.to_u64())
+    buf
+}
+
+// ---- transport ----
+
+/// Sends one query request. Before anything reaches the CP, the bytes
+/// written into the mmap window are read back through the kernel and
+/// compared; a mismatch aborts the send (telmgr.c's verify step).
+fn send_request(mut st: TxState, q: u64, sim: u64, tid: u32) -> bool needs { std.os.Libc, DevSys, std.Unsafe, std.sys.Stdio, std.sys.Clock } {
+    let msg = build_request(st.cid, q, sim, tid, tid | 0x80000000u32)
+    let len = msg.len()
+    log_line("TX ${query_name(q)} msgId=0x${hexn(query_req(q).to_u64(), 4u64)} tid=${tid.to_u64()} sim=$sim")
+    hexdump("request", msg, len)
+    let v: std.os.SockValue = std.os.SockValue { bytes: [0; 128] }
+    put32le(mut v, 0u64, IF_CAPI2)
+    put32le(mut v, 4u64, TXSZ)
+    v.bytes[8] = 0u8
+    put32le(mut v, 12u64, 0u32)
+    let (ok_alloc, _, v2) = xioctl(st.fd, REQ_ALLOC_PTR, mut v, "ALLOC_BUFFER_PTR")
+    v = v2
+    if !ok_alloc { return false }
+    let handle = get32le(v, 16u64)
+    let offset = get32le(v, 20u64)
+    let alloc = get32le(v, 24u64)
+    log_line("  handle=0x${hexn(handle.to_u64(), 8u64)} offset=0x${hexn(offset.to_u64(), 0u64)} alloc=${alloc.to_u64()}")
+    if handle == 0u32 || offset.to_u64() >= st.shm_len || len > st.shm_len - offset.to_u64() {
+        log_line("bad buffer from kernel, not sending")
+        return false
+    }
+    let dst = st.shm.byte_add(offset.to_u64())
+    loop (i: u64 = 0) {
+        if i >= len { break }
+        dst.write_at(i, msg[i])
+        continue(i + 1)
+    }
+    let back: Vec<u8> = Vec.filled(len, 0u8)
+    let rd = try DevSys.read_buffer(st.fd, REQ_READ, st.cid, mut back, len.to_u32(), handle)
+    if !shim_ok(rd, "READ_BUFFER(verify)", REQ_READ) { return false }
+    loop (i: u64 = 0) {
+        if i >= len { break }
+        if back[i] != msg[i] {
+            hexdump("kernel view differs", back, len)
+            log_line("mmap offset is wrong for this kernel; not sending")
+            return false
+        }
+        continue(i + 1)
+    }
+    let txr = try DevSys.tx_buffer(st.fd, REQ_TX, st.cid, IF_CAPI2, st.cid, handle, st.cid, query_req(q), msg, len.to_u32())
+    shim_ok(txr, "TX_BUFFER", REQ_TX)
+}
+
+/// Waits for one packet. Returns (kind, len): kind 0 = nothing arrived,
+/// 1 = data packet of len bytes now in st.rxbuf, 2 = fatal error or a
+/// CP reset notification (telmgr.c's receive() return convention).
+fn receive(mut st: TxState, wait_ms: u32) -> (u8, u64) needs { std.os.Libc, DevSys, std.sys.Stdio, std.sys.Clock } {
+    let v: std.os.SockValue = std.os.SockValue { bytes: [0; 128] }
+    v.bytes[0] = st.cid.to_u8()
+    put32le(mut v, 4u64, wait_ms)
+    let (ok_poll, code_poll, _) = xioctl(st.fd, REQ_POLL, mut v, "POLL")
+    if !ok_poll {
+        if code_poll == ERR_EINTR { return (0u8, 0u64) }
+        return (2u8, 0u64)
+    }
+    let v2: std.os.SockValue = std.os.SockValue { bytes: [0; 128] }
+    v2.bytes[0] = st.cid.to_u8()
+    let (ok_rx, code_rx, v3) = xioctl(st.fd, REQ_RX, mut v2, "RX_BUFFER")
+    if !ok_rx {
+        if code_rx == ERR_EAGAIN { return (0u8, 0u64) }
+        return (2u8, 0u64)
+    }
+    let iftype = get32le(v3, 0u64)
+    let channel = v3.bytes[4]
+    let handle = get32le(v3, 8u64)
+    let rlen = get32le(v3, 12u64)
+    let rtype = get32le(v3, 20u64)
+    log_line("RX handle=0x${hexn(handle.to_u64(), 8u64)} len=${rlen.to_u64()} type=${rtype.to_u64()} if=${iftype.to_u64()} ch=${channel.to_u64()}")
+    if rtype == 2u32 {
+        log_line("CP RESET notification, exiting")
+        return (2u8, 0u64)
+    }
+    if rtype != 0u32 || handle == 0u32 { return (0u8, 0u64) }
+    let n = std.num.min<u32>(rlen, RXMAX)
+    let rd = try DevSys.read_buffer(st.fd, REQ_READ, st.cid, mut st.rxbuf, n, handle)
+    let ok_read = shim_ok(rd, "READ_BUFFER", REQ_READ)
+    let vf: std.os.SockValue = std.os.SockValue { bytes: [0; 128] }
+    put32le(mut vf, 0u64, handle)
+    vf.bytes[8] = st.cid.to_u8()
+    let (_, _, _) = xioctl(st.fd, REQ_FREE, mut vf, "FREE_BUFFER")
+    if !ok_read { return (0u8, 0u64) }
+    hexdump("response", st.rxbuf, n.to_u64())
+    (1u8, n.to_u64())
+}
+
+// ---- decoding ----
+
+fn clean_string(mut d: [u8], s: [u8], n: u64) {
+    loop (i: u64 = 0) {
+        if i >= n || s[i] == 0u8 { break }
+        let b = s[i]
+        d[i] = if b >= 32u8 && b < 127u8 { b } else { 63u8 }
+        continue(i + 1)
+    }
+}
+
+/// True if the packet now in st.rxbuf[0..n] answers query (q, tid).
+/// A negative q means "unsolicited": log the header and never match.
+fn decode(st: TxState, n: u64, q: i64, tid: u32, mut s: Sim) -> bool needs { std.sys.Stdio, std.sys.Clock } {
+    let buf: [u8] = st.rxbuf
+    let pos: u64 = 0u64
+    let bad: bool = false
+    let mtype = get32be(buf, mut pos, mut bad)
+    let index = get32be(buf, mut pos, mut bad)
+    let htid = get32be(buf, mut pos, mut bad)
+    let hcid = get32be(buf, mut pos, mut bad)
+    let mid = get32be(buf, mut pos, mut bad)
+    let present = get32be(buf, mut pos, mut bad)
+    if bad {
+        log_line("  short packet")
+        return false
+    }
+    log_line("  msgType=${mtype.to_u64()} clientIndex=${index.to_u64()} tid=${htid.to_u64()} clientID=${hcid.to_u64()} msgId=0x${hexn(mid.to_u64(), 4u64)} payload=${present.to_u64()}")
+    if q < 0 || htid != tid || mid != query_rsp(q.to_u64()) {
+        log_line("  not the awaited response (ACK or unsolicited); left undecoded")
+        return false
+    }
+    if present == 0u32 {
+        log_line("  ${query_name(q.to_u64())}: empty payload")
+        return true
+    }
+    let ecid = get32be(buf, mut pos, mut bad)
+    let ereq = get32be(buf, mut pos, mut bad)
+    let ersp = get32be(buf, mut pos, mut bad)
+    let result = get32be(buf, mut pos, mut bad)
+    let cc = get32be(buf, mut pos, mut bad)
+    let ctid = get32be(buf, mut pos, mut bad)
+    let refv = get32be(buf, mut pos, mut bad)
+    let simv = get32be(buf, mut pos, mut bad)
+    let ctid2 = get32be(buf, mut pos, mut bad)
+    log_line("  envelope clientId=${ecid.to_u64()} req=0x${hexn(ereq.to_u64(), 0u64)} rsp=0x${hexn(ersp.to_u64(), 0u64)} result=${result.to_u64()}; ClientInfo id=${cc.to_u64()} tid=${ctid.to_u64()} ref=0x${hexn(refv.to_u64(), 0u64)} sim=${simv.to_u64()} tid=${ctid2.to_u64()}")
+    if bad {
+        log_line("  truncated envelope")
+        return true
+    }
+    if result != 0u32 {
+        log_line("  ${query_name(q.to_u64())}: CP returned error result ${result.to_u64()}")
+        return true
+    }
+    let raw: [u8; 24] = [0; 24]
+    let have_now: bool = false
+    if q.to_u64() == Q_IMSI {
+        let ptr = get32be(buf, mut pos, mut bad)
+        if ptr == 0u32 {
+            log_line("  IMSI: null")
+            return true
+        }
+        get_opaque(buf, mut pos, mut bad, mut raw, 16u64)
+        if !bad {
+            clean_string(mut s.imsi, raw, 16u64)
+            have_now = true
+        }
+    } else if q.to_u64() == Q_ICCID {
+        get_opaque(buf, mut pos, mut bad, mut raw, 21u64)
+        if !bad {
+            clean_string(mut s.iccid, raw, 21u64)
+            have_now = true
+        }
+    } else {
+        let val = get32be(buf, mut pos, mut bad)
+        if !bad {
+            s.val[q.to_u64()] = val
+            have_now = true
+        }
+    }
+    if bad {
+        log_line("  truncated payload")
+        return true
+    }
+    if have_now { s.have[q.to_u64()] = true }
+    true
+}
+
+/// Returns 0 when the query finished (answered or timed out), -1 on a
+/// fatal transport error, like telmgr.c's query().
+fn query(mut st: TxState, q: u64, sim: u64, mut s: Sim) -> i32 needs { std.os.Libc, DevSys, std.Unsafe, std.sys.Stdio, std.sys.Clock } {
+    st.tid += 1u32
+    let tid = st.tid
+    if !send_request(mut st, q, sim, tid) { return -1 }
+    let start = std.sys.Clock.now()
+    loop {
+        let (kind, plen) = receive(mut st, 500u32)
+        if kind == 2u8 { return -1 }
+        if kind == 1u8 && decode(st, plen, q.to_i64(), tid, mut s) { return 0 }
+        if std.sys.Clock.now() - start >= 6000000000u64 { break }
+    }
+    log_line("${query_name(q)}: TIMEOUT, no response")
+    0
+}
+
+fn cstr_of(a: [u8]) -> str {
+    loop (i: u64 = 0) {
+        if i >= a.len() || a[i] == 0u8 {
+            return try std.text.from_utf8_slice(a[0..i]) ?? ""
+        }
+        continue(i + 1)
+    }
+}
+
+fn report(sim: u64, s: Sim) needs { std.sys.Stdio, std.sys.Clock } {
+    log_line("")
+    log_line("=== SIM$sim ===")
+    if s.have[Q_PRESENT] {
+        log_line("present (raw SIMPresent_t): ${s.val[Q_PRESENT].to_u64()}")
+    } else {
+        log_line("present: no answer")
+    }
+    if s.have[Q_PIN_REQUIRED] {
+        log_line(if s.val[Q_PIN_REQUIRED] != 0u32 { "PIN required: YES" } else { "PIN required: no" })
+    } else {
+        log_line("PIN required: no answer")
+    }
+    if s.have[Q_PIN_STATUS] {
+        log_line("PIN status (raw SIM_PIN_Status_t): ${s.val[Q_PIN_STATUS].to_u64()}${if s.val[Q_PIN_STATUS] == 0u32 { " (ready)" } else { " (not ready)" }}")
+    } else {
+        log_line("PIN status: no answer")
+    }
+    log_line("IMSI: ${if s.have[Q_IMSI] { cstr_of(s.imsi) } else { "not available" }}")
+    log_line("ICCID: ${if s.have[Q_ICCID] { cstr_of(s.iccid) } else { "not available" }}")
+}
+
+/// Deregisters (when registered), unmaps and closes, in telmgr.c's order.
+fn finish(mut st: TxState, registered: bool) needs { std.os.Libc, DevSys, std.sys.Stdio, std.sys.Clock } {
+    if registered {
+        let v: std.os.SockValue = std.os.SockValue { bytes: [0; 128] }
+        v.bytes[0] = st.cid.to_u8()
+        put32le(mut v, 4u64, IF_CAPI2)
+        let (_, _, _) = xioctl(st.fd, REQ_DEREGISTER, mut v, "DEREGISTER_DATA_IND")
+    }
+    if !st.shm.is_null() {
+        let um = try DevSys.munmap(st.shm, st.shm_len)
+        match um {
+            .Ok(_) => {}
+            .Err(e) => log_line("munmap FAILED: ${e.message()} (${e.code})"),
+        }
+    }
+    if st.fd >= 0 {
+        let cl = try DevSys.close(st.fd)
+        match cl {
+            .Ok(_) => {}
+            .Err(e) => log_line("close FAILED: ${e.message()} (${e.code})"),
+        }
+    }
+}
+
+fn run_all() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.os.Libc, DevSys, std.Unsafe } {
+    let sim: u64 = 1u64
+    let listen_s: u64 = 0u64
+    let dry: bool = false
+    let args = std.os.args()
+    loop (i: u64 = 1) {
+        if i >= args.len() { break }
+        let arg = args[i]
+        if arg == "--sim" {
+            if i + 1u64 < args.len() {
+                let next: str = args[i + 1u64]
+                sim = try std.num.parse_u64(next) ?? 0u64
+                continue(i + 2u64)
+            }
+            continue(i + 1u64)
+        }
+        if arg == "--listen" {
+            if i + 1u64 < args.len() {
+                let next2: str = args[i + 1u64]
+                listen_s = try std.num.parse_u64(next2) ?? 0u64
+                continue(i + 2u64)
+            }
+            continue(i + 1u64)
+        }
+        if arg == "--dry-run" {
+            dry = true
+            continue(i + 1u64)
+        }
+        std.sys.Stdio.eprintln("usage: telmgr [--sim 1|2] [--listen SECONDS] [--dry-run]")
+        return 2u8
+    }
+    if sim != 1u64 && sim != 2u64 {
+        std.sys.Stdio.eprintln("--sim must be 1 or 2")
+        return 2u8
+    }
+    if dry {
+        let st0: TxState = TxState { fd: -1, cid: 70u32, tid: 0u32, shm: std.ffi.MutPtr.null(), shm_len: 0u64, rxbuf: [] }
+        loop (q: u64 = 0) {
+            if q >= 5u64 { break }
+            let m = build_request(st0.cid, q, sim, 0x100u32 + q.to_u64().to_u32(), 0x80000100u32 + q.to_u64().to_u32())
+            log_line("dry-run ${query_name(q)}")
+            hexdump("request", m, m.len())
+            continue(q + 1u64)
+        }
+        return 0u8
+    }
+    let st: TxState = TxState { fd: -1, cid: 0u32, tid: 0x9400u32, shm: std.ffi.MutPtr.null(), shm_len: 0u64, rxbuf: Vec.filled(RXMAX.to_u64(), 0u8) }
+    let open_r = try std.os.Libc.open("/dev/bcm_irpc", 524290i32, 0u32)
+    match open_r {
+        .Ok(fd) => st.fd = fd,
+        .Err(e) => {
+            log_line("open /dev/bcm_irpc: ${e.message()} (${e.code})")
+            return 1u8
+        }
+    }
+    let vc: std.os.SockValue = std.os.SockValue { bytes: [0; 128] }
+    put32le(mut vc, 0u64, CMD_GET_MAX_IPC_SIZE)
+    let (ok_cmd, _, vc2) = xioctl(st.fd, REQ_CMD, mut vc, "PKT_CMD(GET_MAX_IPC_SIZE)")
+    if !ok_cmd {
+        finish(mut st, false)
+        return 1u8
+    }
+    let shm_size = get32le(vc2, 20u64)
+    log_line("IPC shared memory size: 0x${hexn(shm_size.to_u64(), 0u64)}")
+    if shm_size.to_u64() < 0x10000u64 || shm_size.to_u64() > 0x2000000u64 {
+        log_line("implausible IPC size, refusing to mmap")
+        finish(mut st, false)
+        return 1u8
+    }
+    st.shm_len = shm_size.to_u64()
+    let mapped = DevSys.mmap(std.ffi.MutPtr.null(), st.shm_len, 3i32, 1i32, st.fd, 0i64)
+    if mapped.is_null() || mapped.raw() == std.u64.MAX {
+        log_line("mmap FAILED")
+        finish(mut st, false)
+        return 1u8
+    }
+    st.shm = mapped
+    // 60..91 is the only range REG_MSGS accepts; we do not call REG_MSGS,
+    // so unsolicited messages reach us unfiltered.
+    let registered: bool = false
+    loop (try_cid: u32 = 70u32) {
+        if try_cid > 91u32 { break }
+        let v: std.os.SockValue = std.os.SockValue { bytes: [0; 128] }
+        v.bytes[0] = try_cid.to_u8()
+        put32le(mut v, 4u64, IF_CAPI2)
+        let (ok_reg, code_reg, _) = xioctl(st.fd, REQ_REGISTER, mut v, "REGISTER_DATA_IND")
+        if ok_reg {
+            st.cid = try_cid
+            registered = true
+            break
+        }
+        if code_reg != ERR_EBUSY {
+            finish(mut st, false)
+            return 1u8
+        }
+        continue(try_cid + 1u32)
+    }
+    if !registered {
+        log_line("no free client id")
+        finish(mut st, false)
+        return 1u8
+    }
+    log_line("registered clientId=${st.cid.to_u64()} on INTERFACE_CAPI2")
+    let s: Sim = Sim { have: [false; 5], val: [0; 5], imsi: [0; 17], iccid: [0; 22] }
+    let order: [u64; 5] = [Q_PRESENT, Q_PIN_REQUIRED, Q_PIN_STATUS, Q_ICCID, Q_IMSI]
+    loop (k: u64 = 0) {
+        if k >= 5u64 { break }
+        let q = order[k]
+        if q == Q_IMSI && s.have[Q_PIN_REQUIRED] && s.val[Q_PIN_REQUIRED] != 0u32 {
+            log_line("PIN required: skipping IMSI (no PIN is ever sent)")
+            continue(k + 1u64)
+        }
+        if query(mut st, q, sim, mut s) < 0 {
+            finish(mut st, true)
+            return 1u8
+        }
+        continue(k + 1u64)
+    }
+    report(sim, s)
+    let rc: u8 = 0u8
+    loop (q2: u64 = 0) {
+        if q2 >= 5u64 { break }
+        if s.have[q2] {
+            rc = 0u8
+            break
+        }
+        rc = 3u8
+        continue(q2 + 1u64)
+    }
+    if listen_s > 0u64 {
+        log_line("listening $listen_s s for unsolicited messages")
+        let deadline = std.sys.Clock.now() + listen_s * 1000000000u64
+        loop {
+            if std.sys.Clock.now() >= deadline { break }
+            let remain_ms = (deadline - std.sys.Clock.now()) / 1000000u64
+            let wait_ms = std.num.min<u64>(remain_ms, 1000u64)
+            let (kind, plen) = receive(mut st, wait_ms.to_u32())
+            if kind == 2u8 { break }
+            if kind == 1u8 {
+                let _ = decode(st, plen, -1, 0u32, mut s)
+                continue
+            }
+            continue
+        }
+    }
+    finish(mut st, true)
+    rc
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, DevSys, std.Unsafe } {
+        run_all()
+    }
+}

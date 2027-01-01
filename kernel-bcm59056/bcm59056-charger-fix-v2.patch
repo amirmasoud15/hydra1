@@ -1,0 +1,169 @@
+bcm59056-charger-fix-v2 — GT-I9082, for the EXISTING local 6.12.121
+driver (drivers/power/supply/bcm59056-charger.c in the zhaf tree).
+Supersedes ../.cache/up/bcm59056-charger-fix-v1.patch. Corrections
+from the on-device register dump + stock tables:
+
+  * VFLOAT: stock table is NOT (mV-3600)/25. 4200 mV -> 0x0e.
+    Device dump 0x46=0x0e was already correct. v1's "write 24"
+    would have overvolted the pack — do not apply v1's VFLOAT hunk.
+  * 0x47/0x27: primary 0x27 is PMU_REG_INT8 (interrupt status) in
+    the stock BCM59056 map, NOT an input-limit register. Stock
+    programs no ILIM at all: ICC_FC (0x49) IS the charge-current
+    limit. Remove any userspace/kernel poke of 0x27.
+  * EOC: stock support_hw_eoc=0 (software EOC at 100 mA taper,
+    VFLOAT 4200 mV in chrg_zone). The 0xbf EOC settings table in
+    stock is all-zero/unused — leave 0xbf alone.
+
+Apply by adapting names to your header (regmap handles below are
+shown as pmic->regmap_pri / pmic->regmap_sec; your tree may call
+them regmap / regmap_sec — same two I2C slaves 0x08 / 0x0c).
+
+--------------------------------------------------------------------
+1) Replace the body of bcm59056_apply_extcon_state()'s current
+   programming with the stock set_icc_fc() sequence
+   (stock: disable -> write ICC_FC x20 retries -> enable):
+
+static const u8 bcm59056_icc_fc_table[] = {
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00,	/* 50..300   */
+	0x01, 0x01, 0x01,			/* 350..450  */
+	0x02, 0x02, 0x02,			/* 500..600  */
+	0x03,					/* 650       */
+	0x04, 0x04, 0x04,			/* 700..800  */
+	0x05,					/* 850       */
+	0x06, 0x06,				/* 900..950  */
+	0x07, 0x07,				/* 1000..1100 */
+	0x08, 0x08,				/* 1200..1300 */
+	0x09, 0x09,				/* 1400..1500 */
+};
+
+static u8 bcm59056_icc_fc_code(int ma)
+{
+	int setting;
+
+	if (ma < 50)
+		setting = 0;
+	else if (ma > 1500)
+		setting = 24;
+	else if (ma > 1000)
+		setting = (ma - 1000) / 100 + 19;
+	else
+		setting = (ma - 50) / 50;
+	return bcm59056_icc_fc_table[setting];
+}
+
+/* stock bcmpmu_chrgr_usb_en(): masked write, USB_EN bit only */
+static int bcm59056_usb_en(struct bcm59056 *pmic, bool en)
+{
+	return regmap_update_bits(pmic->regmap_pri, 0x42 /* CHG_CTRL */,
+				  BIT(0), en ? BIT(0) : 0);
+}
+
+static int bcm59056_set_charge_current(struct bcm59056 *pmic, int ma)
+{
+	u8 code = bcm59056_icc_fc_code(ma);
+	unsigned int val;
+	int ret, retry;
+
+	if (ma <= 0) {
+		pmic->curr_code = -1;
+		return bcm59056_usb_en(pmic, false);
+	}
+	if (code == pmic->curr_code)
+		return 0;
+
+	ret = bcm59056_usb_en(pmic, false);
+	if (ret)
+		return ret;
+
+	ret = -EIO;
+	for (retry = 0; retry < 20; retry++) {
+		ret = regmap_update_bits(pmic->regmap_pri, 0x49 /* ICC_FC */,
+					 0x0f, code);
+		if (!ret)
+			break;
+	}
+	if (!ret) {
+		ret = regmap_read(pmic->regmap_pri, 0x49, &val);
+		if (!ret && (val & 0x0f) != code) {
+			dev_err(pmic->dev, "ICC_FC readback 0x%02x != 0x%02x\n",
+				val & 0x0f, code);
+			ret = -EIO;
+		}
+	}
+	if (!ret) {
+		pmic->curr_code = code;
+		ret = bcm59056_usb_en(pmic, true);
+	}
+	if (ret)
+		dev_err(pmic->dev, "set_charge_current(%d) failed: %d\n", ma, ret);
+	return ret;
+}
+
+/* in bcm59056_apply_extcon_state() (workqueue context, not notifier):
+ *   DCP -> bcm59056_set_charge_current(pmic, 900);
+ *   SDP -> bcm59056_set_charge_current(pmic, 500);
+ *   disconnect -> bcm59056_set_charge_current(pmic, 0);
+ * Add `int curr_code;` (init -1) to struct bcm59056.
+ * Device dump already showed 0x49=0x06 with 0x42=0x11, i.e. the final
+ * register state was right — if charging still does not start after
+ * this sequence, the next suspects are (a) the charge-enable path
+ * being immediately overridden, (b) a dead 2012 battery (check
+ * voltage rise over 15 min), NOT another register poke.
+--------------------------------------------------------------------
+2) VFLOAT (probe, once) — stock table, (mV-3600)/25 index:
+
+static const u8 bcm59056_vfloat_table[] = {
+	0x01,0x01,0x01,0x01,0x01,0x01, 0x02,0x02, 0x03,0x03,0x04,0x04,
+	0x05,0x05,0x05,0x05, 0x06,0x06,0x07,0x07, 0x08,0x09,0x0a,0x0b,
+	0x0e,0x0e,0x0e,0x0f, 0x10,0x11,0x14,0x14, 0x14,0x15,0x16,0x17,0x18,
+};
+/* index 24 = 4200 mV -> 0x0e */
+regmap_update_bits(pmic->regmap_pri, 0x46 /* VFLOAT */, 0x1f,
+		   bcm59056_vfloat_table[(4200 - 3600) / 25]);
+/* On the dumped device this writes the value already present (0x0e). */
+--------------------------------------------------------------------
+3a) CURRENT_NOW: honest -ENODATA until FG current (below) works.
+    In bcm59056_batt_get_property():
+
+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+		/* was: a frozen -28000 uA from the dead RTM channel */
+		return -ENODATA;
+--------------------------------------------------------------------
+3b) FG coulomb counter (secondary map), port of stock
+    fg_acc_mas()/bcm59055_fg_read_soc() semantics for BCM59056 map:
+      - enable in probe: regmap_update_bits(sec, 0xa0, BIT(0), BIT(0));
+        (FG_HOSTEN — without it ACCM never moves; check on device by
+         sampling 0xa6..0xa9 twice 60 s apart while charging)
+      - freeze, bulk-read 0xa6..0xa9 (ACCM3..ACCM0), unfreeze:
+        regmap_update_bits(sec, 0xa1, BIT(5) /*FRZREAD*/, BIT(5));
+        regmap_bulk_read(sec, 0xa6, buf, 4);
+        regmap_update_bits(sec, 0xa1, BIT(5), 0);
+        acc = buf[0]<<24 | buf[1]<<16 | buf[2]<<8 | buf[3]; /* s32 */
+      - in your existing poll work (bcm59056_update_fuel_gauge):
+        s32 delta = acc - prev_acc;              /* s32 wrap-safe */
+        s64 dt_us = ktime_us_delta(now, prev_time);
+        /* stock fg_acc_mas returns mC; fg_capacity_full = mAh*3600.
+         * Calibrate scale on device: at a known ~900 mA, delta_mC
+         * over dt_s should be ~900*dt_s. Set FG_MCC_PER_LSB from
+         * that measurement (see README calibration section).
+         */
+        fg_current_ua = -(s64)delta * FG_MCC_PER_LSB * 1000000 / dt_us;
+        /* minus: stock accumulator grows while charging;
+         * power_supply convention is charging < 0 (matches the
+         * -28000 sign you already expose). Verify by unplug flip.
+         */
+      - CURRENT_NOW then returns fg_current_ua once two samples
+        exist, else -ENODATA. Stock instead reads instant current
+        from ADC channel PMU_ADC_FG_CURRSMPL (bcmpmu-em.c
+        pem->batt_curr = req.cnv) — if your bcm59056_read_adc10()
+        can address that channel, that remains the most faithful
+        option; ACCM delta is the register-only fallback.
+--------------------------------------------------------------------
+Verification (read-only userspace checks only, no regmap pokes):
+  i2cget -y 3 0x08 0x42   # expect bit0=1 while DCP attached (0x11 ok)
+  i2cget -y 3 0x08 0x46   # expect 0x0e (4200 mV)
+  i2cget -y 3 0x08 0x49   # expect 0x06 (900 mA code)
+  i2cget -y 3 0x0c 0xa6..0xa9 twice, 60 s apart  # ACCM must move
+  cat /sys/class/power_supply/*/voltage_now every 2 min for 15 min
+  # expect a sustained rise once the sequence lands; unplug test:
+  # current sign flips / CURRENT_NOW disappears -> FG path works.

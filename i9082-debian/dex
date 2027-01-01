@@ -42,17 +42,38 @@ if ! pgrep -x Xorg >/dev/null 2>&1; then
   sleep 6
 fi
 
+# Real Xauthority is the -auth file startx passed to Xorg; /root/.Xauthority
+# may be stale, which made the xset DPMS-off below silently fail and left
+# the panel dark (brightness=0). Extract it from the running Xorg cmdline.
+XAUTH=$(pgrep -a Xorg 2>/dev/null | sed -n 's/.*-auth \([^ ]*\).*/\1/p' | head -n 1)
+if [ -z "$XAUTH" ] || [ ! -f "$XAUTH" ]; then
+  XAUTH=/root/.Xauthority
+fi
+
 # Keep the panel awake: DPMS blanking drops the backlight to 0 and the
 # panel then shows a stale frame on wake (looks like a freeze). Disable
 # screensaver/DPMS blanking for this desktop session.
 if command -v xset >/dev/null 2>&1; then
-  DISPLAY=:0 XAUTHORITY=/root/.Xauthority xset s off -dpms >/dev/null 2>&1 || true
+  if ! DISPLAY=:0 XAUTHORITY="$XAUTH" xset s off -dpms >/dev/null 2>&1; then
+    echo "dex: WARNING: xset DPMS-off failed (auth=$XAUTH)" >&2
+  fi
+  DISPLAY=:0 XAUTHORITY="$XAUTH" xset dpms force on >/dev/null 2>&1 || true
 fi
+
+# Force the panel lit: sysfs brightness can sit at 0 after boot/modeset,
+# which looks exactly like a frozen/black display even when Xorg is fine.
+for d in /sys/class/backlight/*; do
+  [ -d "$d" ] || continue
+  echo 0 > "$d/bl_power" 2>/dev/null || true
+  if [ -f "$d/max_brightness" ]; then
+    echo "$(cat "$d/max_brightness")" > "$d/brightness" 2>/dev/null || true
+  fi
+done
 
 if ! pgrep -x x11vnc >/dev/null 2>&1; then
   # -cursor: send cursor shape/position to the VNC client (our driver has
   # no hardware cursor plane, so the client renders the pointer itself).
-  x11vnc -display :0 -auth /root/.Xauthority -noshm -forever -shared -rfbport 5900 -nopw -bg -cursor -ncache 10 -o /tmp/x11vnc.log >/dev/null 2>&1
+  x11vnc -display :0 -auth "$XAUTH" -noshm -forever -shared -rfbport 5900 -nopw -bg -cursor -ncache 10 -o /tmp/x11vnc.log >/dev/null 2>&1
   sleep 1
 fi
 

@@ -1588,7 +1588,15 @@
  	}
  }
  
-@@ -3359,6 +4364,22 @@
+@@ -3327,6 +4332,7 @@
+ 	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
+ 	.enable_vblank = vc_kona_crtc_enable_vblank,
+ 	.disable_vblank = vc_kona_crtc_disable_vblank,
++	.cursor_set = NULL, /* handled by drm_mode_cursor_universal via CURSOR plane */
+ };
+ 
+ static int vc_kona_plane_atomic_check(struct drm_plane *plane,
+@@ -3359,6 +4365,22 @@
  	.atomic_update = vc_kona_plane_atomic_update,
  };
  
@@ -1611,7 +1619,7 @@
  static const struct drm_plane_funcs vc_kona_plane_funcs = {
  	.update_plane = drm_atomic_helper_update_plane,
  	.disable_plane = drm_atomic_helper_disable_plane,
-@@ -3366,18 +4387,87 @@
+@@ -3366,18 +4388,87 @@
  	.reset = drm_atomic_helper_plane_reset,
  	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
  	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
@@ -1702,7 +1710,7 @@
  	.atomic_check = drm_atomic_helper_check,
  	.atomic_commit = drm_atomic_helper_commit,
  };
-@@ -3419,6 +4509,7 @@
+@@ -3419,6 +4510,7 @@
  
  	drm = &vc->drm;
  	mutex_init(&vc->wfc_mutex);
@@ -1710,7 +1718,7 @@
  	mutex_init(&vc->fb_mutex);
  	mutex_init(&vc->submit_mutex);
  	mutex_init(&vc->khst_rpc_mutex);
-@@ -3443,6 +4534,13 @@
+@@ -3443,6 +4535,13 @@
  	if (!vc->retire_wq)
  		return -ENOMEM;
  
@@ -1724,7 +1732,24 @@
  	for (i = 0; i < VC_KONA_EXEC_SLOTS; i++) {
  		vc->slots[i].vc = vc;
  		INIT_WORK(&vc->slots[i].retire_work, vc_kona_retire_work);
-@@ -3500,7 +4598,7 @@
+@@ -3493,21 +4592,31 @@
+ 
+ 	vc->num_planes = vc->wfc_ready ? VC_KONA_NUM_PLANES : 1;
+ 	for (i = 0; i < vc->num_planes; i++) {
+-		enum drm_plane_type ptype = (i == 0) ?
+-			DRM_PLANE_TYPE_PRIMARY : DRM_PLANE_TYPE_OVERLAY;
++		/* Plane 1 is the hardware cursor plane: modesetting needs a
++		 * real DRM_PLANE_TYPE_CURSOR for correct desktop pointer
++		 * hotspot/alpha handling. The legacy drmModeSetCursor path
++		 * is handled by drm_mode_cursor_universal (no .cursor_set
++		 * needed). Without it the desktop pointer was broken
++		 * (modesetting fell back to overlay-as-cursor heuristics).
++		 */
++		enum drm_plane_type ptype = (i == 0) ? DRM_PLANE_TYPE_PRIMARY :
++			(i == 1) ? DRM_PLANE_TYPE_CURSOR :
++			DRM_PLANE_TYPE_OVERLAY;
+ 
+ 		ret = drm_universal_plane_init(drm, &vc->planes[i], 0x1,
  					       &vc_kona_plane_funcs,
  					       vc_kona_formats,
  					       ARRAY_SIZE(vc_kona_formats),
@@ -1733,7 +1758,17 @@
  		if (ret)
  			goto err_vchiq;
  
-@@ -3580,6 +4678,8 @@
+ 		drm_plane_helper_add(&vc->planes[i], &vc_kona_plane_helper_funcs);
+ 
+ 		if (vc->wfc_ready) {
+-			drm_plane_create_zpos_property(&vc->planes[i], i, 0,
++			drm_plane_create_zpos_property(&vc->planes[i],
++				ptype == DRM_PLANE_TYPE_CURSOR ?
++				VC_KONA_NUM_PLANES - 1 : i, 0,
+ 						       VC_KONA_NUM_PLANES - 1);
+ 			drm_plane_create_alpha_property(&vc->planes[i]);
+ 			drm_plane_create_blend_mode_property(&vc->planes[i],
+@@ -3580,6 +4689,8 @@
  	}
  err_wq:
  	destroy_workqueue(vc->retire_wq);
@@ -1742,7 +1777,7 @@
  	return ret;
  }
  
-@@ -3593,6 +4693,8 @@
+@@ -3593,6 +4704,8 @@
  	drm_atomic_helper_shutdown(&vc->drm);
  	flush_workqueue(vc->retire_wq);
  	destroy_workqueue(vc->retire_wq);

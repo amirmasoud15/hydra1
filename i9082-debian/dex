@@ -45,7 +45,7 @@ fi
 if ! pgrep -x x11vnc >/dev/null 2>&1; then
   # -cursor: send cursor shape/position to the VNC client (our driver has
   # no hardware cursor plane, so the client renders the pointer itself).
-  x11vnc -display :0 -auth /root/.Xauthority -noshm -forever -shared -rfbport 5900 -nopw -bg -cursor -o /tmp/x11vnc.log >/dev/null 2>&1
+  x11vnc -display :0 -auth /root/.Xauthority -noshm -forever -shared -rfbport 5900 -nopw -bg -cursor -ncache 10 -o /tmp/x11vnc.log >/dev/null 2>&1
   sleep 1
 fi
 

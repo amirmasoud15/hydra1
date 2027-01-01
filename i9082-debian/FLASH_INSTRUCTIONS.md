@@ -174,11 +174,17 @@ sync
 
 Then reboot (`i9082-poweroff reboot` in manual mode, `systemctl reboot` under systemd). Saved Wi-Fi configuration and all other data are preserved. For a completely fresh install instead, wipe p19 in TWRP (or create `/sdcard/i9082-wipe-p19`) and flash the ZIP.
 
-## Device-verified boot images (updated 2026-12-27)
+## Boot image status (updated 2027-01-01, corrected)
 
-Current known-good (device-tested on GT-I9082):
+> **Correction:** an earlier revision of this section called `gpuallgcc11` "device-verified known-good" and "VNC stable". That was wrong: the `glxinfo -B` success (Broadcom VC4 V3D 2.1, `direct rendering: Yes`, `Accelerated: yes`) was captured on a **gpuallgcc10** boot. Proof: gcc11 `KHSTWAIT` log lines always carry a `polls=%d` field; every device log captured so far lacks it, so the running kernel has always been gcc10. `gpuallgcc11` has **not yet been flashed/booted on hardware** — treat it as untested.
 
-- `boot-i9082-debian-6.12.121-bcm59056-gatefix-colorfix6-1150-gpuallgcc11.img` — 7,487,488 B, SHA-256 `e8fda83f213da36ef121c5b204a9fbf9d58b9cba6fe1dd059426e9890dc601ea`. Local LXDE desktop and VNC (x11vnc) stable under heavy clicking; `glxinfo -B` reports Broadcom VC4 V3D 2.1, `direct rendering: Yes`, `Accelerated: yes` (no software rendering). GCC-built zImage on the 1150 template (byte-exact ramdisk); flash only p5 as above.
+Device-flashed and boot-tested on GT-I9082:
 
-Earlier `gpuallgcc5`-`gpuallgcc10` images render the desktop but eventually wedge the firmware bulk channel under submit flood (menu/VNC bursts) after ~1200-3200 submits; do not use as daily images. The 1150 template image (SHA-256 `7817c839...cc5`) remains the assembly template and last-resort rollback base. Zig-built kernels do not boot on this device; only GCC-built zImages are usable.
+- `boot-i9082-debian-6.12.121-bcm59056-gatefix-colorfix6-1150-gpuallgcc10.img` — 7,491,584 B, SHA-256 `9a1ab5fe4ffd49811b85983d005594641e0a86e02f6e3f19df0591ece86141ee`. Direct rendering confirmed (`glxinfo -B`: VC4 V3D 2.1, Mesa 22.3.6). **Known wedge:** under submit flood (heavy local clicking/dragging or VNC) Xorg eventually blocks in D state on the firmware bulk channel after ~1200-3200 submits and the desktop/VNC freeze; recovery requires a full reboot (`dex stop` cannot kill a D-state Xorg). Latest reproduction: 2027-01-01, Xorg D-state during a dex-local touch/drag capture. Not a daily-stable image.
+
+Not yet executed on hardware:
+
+- `boot-i9082-debian-6.12.121-bcm59056-gatefix-colorfix6-1150-gpuallgcc11.img` — 7,487,488 B, SHA-256 `e8fda83f213da36ef121c5b204a9fbf9d58b9cba6fe1dd059426e9890dc601ea`. gcc10 plus WAIT-status polling in `vc_khrn_wait`. **Verify it is really the booted kernel before judging it:** `dmesg | grep KHSTWAIT` lines must contain `polls=`, and/or read back p5 and compare the SHA-256 of the first 7,487,488 bytes. gcc9 (earlier polling variant) black-screened — if gcc11 black-screens, roll back per below.
+
+Earlier `gpuallgcc5`-`gpuallgcc9` images render the desktop but wedge earlier or black-screen (gcc6/gcc9); do not use. The 1150 template image (SHA-256 `7817c839...cc5`) remains the assembly template and last-resort rollback base. Zig-built kernels do not boot on this device; only GCC-built zImages are usable.
 

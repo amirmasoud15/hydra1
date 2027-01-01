@@ -766,7 +766,7 @@
  	return ret;
  }
  
-@@ -2854,16 +3209,16 @@
+@@ -2854,13 +3209,13 @@
  	switch (drm_fmt) {
  	case DRM_FORMAT_ABGR8888:
  		*has_alpha = true;
@@ -782,11 +782,7 @@
 +		return KHRN_FMT_ABGR_8888_RSO;
  	case DRM_FORMAT_XRGB8888:
  		*has_alpha = false;
--		return KHRN_FMT_XRGB_8888_RSO;
-+		return KHRN_FMT_ARGB_8888_RSO;
- 	case DRM_FORMAT_RGB565:
- 		*has_alpha = false;
- 		return KHRN_FMT_RGB_565_RSO;
+ 		return KHRN_FMT_XRGB_8888_RSO;
 @@ -2906,6 +3261,30 @@
  	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
  };
@@ -930,7 +926,16 @@
  
  	for (z = 0; z < VC_KONA_NUM_PLANES; z++) {
  		struct drm_plane_state *ps;
-@@ -3101,12 +3564,27 @@
+@@ -3090,6 +3553,8 @@
+ 		unsigned long fflags;
+ 		bool has_alpha = false;
+ 		u32 khrn_fmt, stream_hdl, trans;
++		u32 show_fmt;
++		bool swap_rb;
+ 		u32 src_w, src_h, dst_w, dst_h;
+ 		unsigned int rot;
+ 		bool rot_90_270;
+@@ -3101,12 +3566,44 @@
  		ps = plane->state;
  		fb = ps->fb;
  		gem = drm_fb_dma_get_gem_obj(fb, 0);
@@ -944,6 +949,23 @@
  
  		khrn_fmt = vc_drm_fmt_to_khrn(fb->format->format, &has_alpha);
 -		if (!khrn_fmt)
++
++		/* Firmware scanout streams read byte0 as R for every 8888
++		 * khrn fmt value tried on this panel (0x8428/0xe428/0xf428
++		 * all showed XRGB8888 red as blue while VNC read the BO
++		 * correctly), so XRGB/ARGB scanout BOs are R/B-swapped
++		 * into the per-plane shadow and shown with the proven
++		 * byte0=R fmt. XBGR/ABGR BOs (bytes already [R,G,B,x])
++		 * and RGB565 go direct. */
++		swap_rb = false;
++		show_fmt = khrn_fmt;
++		if (fb->format->format == DRM_FORMAT_XRGB8888) {
++			swap_rb = true;
++			show_fmt = KHRN_FMT_XRGB_8888_RSO;
++		} else if (fb->format->format == DRM_FORMAT_ARGB8888) {
++			swap_rb = true;
++			show_fmt = KHRN_FMT_ARGB_8888_RSO;
++		}
 +		if (!khrn_fmt) {
 +			dev_warn_ratelimited(vc->drm.dev,
 +				"flush_wfc skip z=%u: no khrn fmt for %p4cc\n", z,
@@ -960,7 +982,7 @@
  
  		bo = to_vc_kona_bo(&gem->base);
  
-@@ -3117,34 +3595,178 @@
+@@ -3117,34 +3614,284 @@
  		if (bo_fence) {
  			if (!dma_fence_is_signaled(bo_fence))
  				dma_fence_wait_timeout(bo_fence, false,
@@ -1090,6 +1112,18 @@
 +							    gem->vaddr + fb->offsets[0],
 +							    src_avail, fb->width,
 +							    fb->height, cpp);
++					if (swap_rb) {
++						u32 *p = sh->vaddr;
++						size_t i, n = need / 4;
++
++						for (i = 0; i < n; i++) {
++							u32 v = p[i];
++
++							p[i] = (v & 0xff00ff00U) |
++							       ((v & 0x00ff0000U) >> 16) |
++							       ((v & 0x000000ffU) << 16);
++						}
++					}
 +					/* Push shadow contents out of the CPU caches for firmware DMA */
 +					dmac_flush_range(sh->vaddr, (u8 *)sh->vaddr + need);
 +					dma_sync_single_for_device(vc->drm.dev, sh->dma, need,
@@ -1110,7 +1144,7 @@
 +							&sh->dma, &gem->dma_addr);
 +					}
 +					vc_khrn_umem_acquire(vc, sh->umem_hdl);
-+					ret = vc_khrn_task_show(vc, stream_hdl, khrn_fmt,
++					ret = vc_khrn_task_show(vc, stream_hdl, show_fmt,
 +							    fb->width, fb->height,
 +							    fb->width * cpp,
 +							    sh->umem_hdl, 0, NULL);
@@ -1121,7 +1155,7 @@
 +					if (use_shadow) {
 +						bo->wfc_shown_epoch = vc->wfc_epoch;
 +						bo->wfc_shown_seqno = bo_seq;
-+						bo->wfc_shown_fmt = khrn_fmt;
++						bo->wfc_shown_fmt = show_fmt;
 +						bo->wfc_shown_w = fb->width;
 +						bo->wfc_shown_h = fb->height;
 +					bo->wfc_shown_pitch = fb->width * cpp;
@@ -1130,6 +1164,100 @@
 +							      "detile show: umem=0x%x %ux%u pitch=%u src_avail=%zu\n",
 +							      sh->umem_hdl, fb->width, fb->height,
 +							      fb->width * cpp, src_avail);
++					}
++				}
++			}
++			if (!use_shadow && swap_rb) {
++				struct vc_kona_detile_shadow *sh =
++					&vc->detile_shadow[z];
++				u32 cpp = fb->format->cpp[0];
++				size_t need = (size_t)fb->width * fb->height * cpp;
++				size_t src_avail = gem->base.size > fb->offsets[0] ?
++					gem->base.size - fb->offsets[0] : 0;
++
++				if (!sh->vaddr || sh->size < need) {
++					void *nv;
++					dma_addr_t nd;
++
++					nv = dma_alloc_coherent(vc->drm.dev, need, &nd,
++								GFP_KERNEL);
++					if (nv) {
++						if (sh->vaddr)
++							dma_free_coherent(vc->drm.dev,
++									  sh->size,
++									  sh->vaddr, sh->dma);
++						sh->vaddr = nv;
++						sh->dma = nd;
++						sh->size = need;
++						sh->umem_hdl = vc_khrn_umem_wrap(vc,
++									     (u32)nd, (u32)need);
++					} else {
++						dev_warn_ratelimited(vc->drm.dev,
++							"rswap shadow alloc %zu failed\n", need);
++					}
++				}
++				if (sh->vaddr && !sh->umem_hdl) {
++					sh->umem_hdl = vc_khrn_umem_wrap(vc,
++									 (u32)sh->dma,
++									 (u32)sh->size);
++					if (sh->umem_hdl)
++						dev_info_ratelimited(vc->drm.dev,
++							"rswap shadow umem=0x%x dma=%pad size=%zu\n",
++							sh->umem_hdl, &sh->dma, sh->size);
++				}
++				if (sh->vaddr && sh->umem_hdl && gem->vaddr &&
++				    fb->pitches[0] >= fb->width * cpp) {
++					const u8 *sbase = (const u8 *)gem->vaddr +
++						fb->offsets[0];
++					u32 y;
++					int ret;
++
++					/* V3D writes bypass L1 (see detile path) */
++					dma_sync_single_for_cpu(vc->drm.dev,
++						gem->dma_addr + fb->offsets[0],
++						src_avail, DMA_FROM_DEVICE);
++					dmac_flush_range(gem->vaddr + fb->offsets[0],
++						(u8 *)gem->vaddr + fb->offsets[0] + src_avail);
++					for (y = 0; y < fb->height; y++) {
++						const u32 *sp = (const u32 *)(sbase +
++							(size_t)y * fb->pitches[0]);
++						u32 *dp = (u32 *)sh->vaddr +
++							(size_t)y * fb->width;
++						u32 x;
++
++						for (x = 0; x < fb->width; x++) {
++							u32 v = sp[x];
++
++							dp[x] = (v & 0xff00ff00U) |
++								((v & 0x00ff0000U) >> 16) |
++								((v & 0x000000ffU) << 16);
++						}
++					}
++					dmac_flush_range(sh->vaddr, (u8 *)sh->vaddr + need);
++					dma_sync_single_for_device(vc->drm.dev, sh->dma, need,
++								   DMA_TO_DEVICE);
++					vc_khrn_umem_acquire(vc, sh->umem_hdl);
++					ret = vc_khrn_task_show(vc, stream_hdl, show_fmt,
++							    fb->width, fb->height,
++							    fb->width * cpp,
++							    sh->umem_hdl, 0, NULL);
++					if (ret)
++						dev_warn_ratelimited(vc->drm.dev,
++							"rswap task_show ret=%d\n", ret);
++					use_shadow = !ret;
++					if (use_shadow) {
++						bo->wfc_shown_epoch = vc->wfc_epoch;
++						bo->wfc_shown_seqno = bo_seq;
++						bo->wfc_shown_fmt = show_fmt;
++						bo->wfc_shown_w = fb->width;
++						bo->wfc_shown_h = fb->height;
++						bo->wfc_shown_pitch = fb->width * cpp;
++						bo->wfc_shown_off = 0;
++						dev_info_once(vc->drm.dev,
++							"rswap show: fmt=%p4cc khrn=0x%x umem=0x%x %ux%u pitch=%u\n",
++							&fb->format->format, show_fmt,
++							sh->umem_hdl, fb->width, fb->height,
++							fb->width * cpp);
 +					}
 +				}
 +			}
@@ -1149,7 +1277,7 @@
  				vc_khrn_umem_acquire(vc, bo->vc_umem_hdl);
  				vc_khrn_task_show(vc, stream_hdl, khrn_fmt,
  						  fb->width, fb->height, fb->pitches[0],
-@@ -3305,10 +3927,24 @@
+@@ -3305,10 +4052,24 @@
  	}
  
  	if (crtc->state->event) {
@@ -1176,7 +1304,7 @@
  	}
  }
  
-@@ -3359,6 +3995,22 @@
+@@ -3359,6 +4120,22 @@
  	.atomic_update = vc_kona_plane_atomic_update,
  };
  
@@ -1199,7 +1327,7 @@
  static const struct drm_plane_funcs vc_kona_plane_funcs = {
  	.update_plane = drm_atomic_helper_update_plane,
  	.disable_plane = drm_atomic_helper_disable_plane,
-@@ -3366,18 +4018,86 @@
+@@ -3366,18 +4143,86 @@
  	.reset = drm_atomic_helper_plane_reset,
  	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
  	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
@@ -1289,7 +1417,7 @@
  	.atomic_check = drm_atomic_helper_check,
  	.atomic_commit = drm_atomic_helper_commit,
  };
-@@ -3443,6 +4163,13 @@
+@@ -3443,6 +4288,13 @@
  	if (!vc->retire_wq)
  		return -ENOMEM;
  
@@ -1303,7 +1431,7 @@
  	for (i = 0; i < VC_KONA_EXEC_SLOTS; i++) {
  		vc->slots[i].vc = vc;
  		INIT_WORK(&vc->slots[i].retire_work, vc_kona_retire_work);
-@@ -3500,7 +4227,7 @@
+@@ -3500,7 +4352,7 @@
  					       &vc_kona_plane_funcs,
  					       vc_kona_formats,
  					       ARRAY_SIZE(vc_kona_formats),
@@ -1312,7 +1440,7 @@
  		if (ret)
  			goto err_vchiq;
  
-@@ -3580,6 +4307,8 @@
+@@ -3580,6 +4432,8 @@
  	}
  err_wq:
  	destroy_workqueue(vc->retire_wq);
@@ -1321,7 +1449,7 @@
  	return ret;
  }
  
-@@ -3593,6 +4322,8 @@
+@@ -3593,6 +4447,8 @@
  	drm_atomic_helper_shutdown(&vc->drm);
  	flush_workqueue(vc->retire_wq);
  	destroy_workqueue(vc->retire_wq);

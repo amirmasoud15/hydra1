@@ -1,6 +1,6 @@
 # GT-I9082 Debian rescue boot image — flash and rollback instructions
 
-**These instructions have not been executed on hardware. The boot image and TWRP ZIPs have not been boot-tested on a physical phone.**
+**Boot images listed under 'Device-verified boot images' below have been flashed and boot-tested on a physical GT-I9082. The TWRP ZIP install/restore flows have not yet been executed on hardware; treat sections 3 and 6 as not yet verified.**
 
 Target only the Samsung **GT-I9082**, not the GT-I9082L. The supplied identifier/layout is `410a989a94421100`; it remains not independently device-verified. Confirm the actual device and recovery layout before using any command.
 
@@ -173,3 +173,12 @@ sync
 ```
 
 Then reboot (`i9082-poweroff reboot` in manual mode, `systemctl reboot` under systemd). Saved Wi-Fi configuration and all other data are preserved. For a completely fresh install instead, wipe p19 in TWRP (or create `/sdcard/i9082-wipe-p19`) and flash the ZIP.
+
+## Device-verified boot images (updated 2026-12-27)
+
+Current known-good (device-tested on GT-I9082):
+
+- `boot-i9082-debian-6.12.121-bcm59056-gatefix-colorfix6-1150-gpuallgcc11.img` — 7,487,488 B, SHA-256 `e8fda83f213da36ef121c5b204a9fbf9d58b9cba6fe1dd059426e9890dc601ea`. Local LXDE desktop and VNC (x11vnc) stable under heavy clicking; `glxinfo -B` reports Broadcom VC4 V3D 2.1, `direct rendering: Yes`, `Accelerated: yes` (no software rendering). GCC-built zImage on the 1150 template (byte-exact ramdisk); flash only p5 as above.
+
+Earlier `gpuallgcc5`-`gpuallgcc10` images render the desktop but eventually wedge the firmware bulk channel under submit flood (menu/VNC bursts) after ~1200-3200 submits; do not use as daily images. The 1150 template image (SHA-256 `7817c839...cc5`) remains the assembly template and last-resort rollback base. Zig-built kernels do not boot on this device; only GCC-built zImages are usable.
+

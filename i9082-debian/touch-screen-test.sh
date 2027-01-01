@@ -12,9 +12,11 @@
 #
 # Env overrides:
 #   DEVICE=/dev/input/eventX
-#   METHOD=auto|evtest|libinput|x11
+#   METHOD=auto|evtest|python|libinput|x11
 #   OUT=/root/some-dir
 # Missing tools are recorded in the output, not fatal.
+# The python fallback reads the raw evdev node (no evtest needed) and
+# writes evtest.txt in evtest-like text format, so summaries are identical.
 
 set -u
 
@@ -64,7 +66,7 @@ evtest_range() {
         }
         END {
             if (n) printf "%d..%d (n=%d)", min, max, n
-            else printf -- "-"
+            else printf "%s", "-"
         }' "$1"
 }
 
@@ -177,6 +179,69 @@ pick_device() {
     fi
 }
 
+capture_python() {
+    # $1=device $2=secs $3=outfile ; returns 0 when python3 capture ran
+    have python3 || return 1
+    [ -n "$1" ] && [ -e "$1" ] || return 1
+    python3 - "$1" "$2" "$3" <<'PYEOF' 2>>"$3.err"
+import os, select, struct, sys, time
+
+dev, secs, outpath = sys.argv[1], float(sys.argv[2]), sys.argv[3]
+fmt = "<llHHi"
+size = struct.calcsize(fmt)
+if size != 16:  # 32-bit arm input_event is 16 bytes; be permissive
+    fmt = "<qqHHi"
+    size = struct.calcsize(fmt)
+
+names = {
+    (0, 0): "SYN_REPORT", (0, 1): "SYN_CONFIG",
+    (1, 330): "BTN_TOUCH", (1, 325): "BTN_TOOL_FINGER",
+    (1, 332): "BTN_TOOL_QUINTTAP", (1, 57): "BTN_LEFT",
+    (3, 0): "ABS_X", (3, 1): "ABS_Y", (3, 2): "ABS_Z",
+    (3, 24): "ABS_PRESSURE", (3, 32): "ABS_DISTANCE",
+    (3, 47): "ABS_MT_SLOT", (3, 48): "ABS_MT_TOUCH_MAJOR",
+    (3, 49): "ABS_MT_TOUCH_MINOR", (3, 50): "ABS_MT_WIDTH_MAJOR",
+    (3, 51): "ABS_MT_WIDTH_MINOR", (3, 52): "ABS_MT_ORIENTATION",
+    (3, 53): "ABS_MT_POSITION_X", (3, 54): "ABS_MT_POSITION_Y",
+    (3, 55): "ABS_MT_TOOL_TYPE", (3, 56): "ABS_MT_BLOB_ID",
+    (3, 57): "ABS_MT_TRACKING_ID", (3, 58): "ABS_MT_PRESSURE",
+    (3, 59): "ABS_MT_DISTANCE", (3, 62): "ABS_MT_PIVOT",
+}
+evnames = {0: "EV_SYN", 1: "EV_KEY", 2: "EV_REL", 3: "EV_ABS", 4: "EV_MSC"}
+
+fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+deadline = time.time() + secs
+buf = b""
+with open(outpath, "w") as out:
+    out.write("python-evdev capture dev=%s fmt=%s size=%d secs=%s\n"
+              % (dev, fmt, size, secs))
+    out.flush()
+    while True:
+        left = deadline - time.time()
+        if left <= 0:
+            break
+        r, _, _ = select.select([fd], [], [], min(left, 0.5))
+        if not r:
+            continue
+        try:
+            chunk = os.read(fd, 65536)
+        except BlockingIOError:
+            continue
+        if not chunk:
+            break
+        buf += chunk
+        while len(buf) >= size:
+            sec, usec, typ, code, val = struct.unpack_from(fmt, buf, 0)
+            buf = buf[size:]
+            cname = names.get((typ, code), str(code))
+            ename = evnames.get(typ, str(typ))
+            out.write("Event: time %.6f.%06d, type %d (%s), code %d (%s), value %d\n"
+                      % (sec, usec, typ, ename, code, cname, val))
+        out.flush()
+os.close(fd)
+PYEOF
+}
+
 detect_x() {
     if [ -z "${DISPLAY:-}" ] && [ -e /tmp/.X11-unix/X0 ]; then
         DISPLAY=:0
@@ -212,7 +277,7 @@ fi
 
 log "== touch/screen test =="
 log "phase=$PHASE secs=$SECS method=$METHOD device=${DEV:-none} x11_id=${XID:-none} display=${DISPLAY:-none}"
-log "tools: evtest=$(command -v evtest 2>/dev/null || echo missing) libinput=$(command -v libinput 2>/dev/null || echo missing) xinput=$(command -v xinput 2>/dev/null || echo missing)"
+log "tools: evtest=$(command -v evtest 2>/dev/null || echo missing) python3=$(command -v python3 2>/dev/null || echo missing) libinput=$(command -v libinput 2>/dev/null || echo missing) xinput=$(command -v xinput 2>/dev/null || echo missing)"
 
 if [ "$SECS" -gt 0 ] 2>/dev/null; then
     did_capture=0
@@ -221,6 +286,13 @@ if [ "$SECS" -gt 0 ] 2>/dev/null; then
         log "CAPTURE evtest on $DEV for ${SECS}s: touch corners/center/edges slowly now..."
         timeout "$SECS" evtest "$DEV" > "$OUT/evtest.txt" 2>&1 || true
         did_capture=1
+    fi
+
+    if [ "$did_capture" -eq 0 ] && { [ "$METHOD" = auto ] || [ "$METHOD" = python ]; } && [ -n "$DEV" ]; then
+        log "CAPTURE python-evdev on $DEV for ${SECS}s: touch corners/center/edges slowly now..."
+        if capture_python "$DEV" "$SECS" "$OUT/evtest.txt"; then
+            did_capture=1
+        fi
     fi
 
     if { [ "$METHOD" = auto ] || [ "$METHOD" = x11 ]; } && have xinput && [ -n "$XID" ]; then
@@ -236,7 +308,7 @@ if [ "$SECS" -gt 0 ] 2>/dev/null; then
     fi
 
     if [ "$did_capture" -eq 0 ]; then
-        log "ERROR: no capture method worked (need evtest, or xinput+touch in X, or libinput). See devices.txt and install evtest/libinput-tools, or set DEVICE=/dev/input/eventN."
+        log "ERROR: no capture method worked (need evtest, or python3 for raw evdev, or xinput+touch in X, or libinput). See devices.txt and install evtest/python3, or set DEVICE=/dev/input/eventN."
     fi
 else
     log "snapshot only (secs=0); no capture performed"
